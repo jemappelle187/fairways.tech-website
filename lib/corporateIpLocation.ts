@@ -1,6 +1,14 @@
 import { BlockList, isIP } from "node:net";
 
-type Location = { area: string; network: string; mapLink: string };
+type Location = {
+  city: string;
+  region: string;
+  country: string;
+  network: string;
+  asn: string;
+  mapLink: string;
+  radiusKm: number | null;
+};
 const cache = new Map<string, { expires: number; lookup: Promise<Location | null> }>();
 let rateLimitedUntil = 0;
 
@@ -42,32 +50,69 @@ export function ipMapLink(latitude: unknown, longitude: unknown) {
 
 function label(value: unknown) {
   return typeof value === "string"
-    ? value.slice(0, 160).replace(/[^\p{L}\p{M}\p{N} .,'’()&-]/gu, "").trim().replace(/&/g, "&amp;")
+    ? value.slice(0, 160).replace(/[^\p{L}\p{M}\p{N} .,'’()&-]/gu, "").trim()
     : "";
 }
 
-async function requestLocation(ip: string): Promise<Location | null> {
+const countries = new Intl.DisplayNames(["en"], {type: "region"});
+
+function edgeLabel(headers: Headers, field: string) {
+  const raw = headers.get("x-vercel-ip-" + field) ?? "";
   try {
-    // Match the marketing site's ipapi.co city/region/country_name/organisation lookup.
-    // This request carries only the edge-observed address and a fixed user agent.
-    const response = await fetch("https://ipapi.co/" + encodeURIComponent(ip) + "/json/", {
+    return raw.length <= 200 ? label(decodeURIComponent(raw)) : "";
+  } catch {
+    return "";
+  }
+}
+
+export function vercelIpLocation(headers: Headers): Location {
+  const country = edgeLabel(headers, "country");
+  return {
+    city: edgeLabel(headers, "city"),
+    region: edgeLabel(headers, "country-region"),
+    country: /^[A-Z]{2}$/.test(country) ? countries.of(country) ?? country : country,
+    network: "",
+    asn: "",
+    mapLink: ipMapLink(headers.get("x-vercel-ip-latitude"), headers.get("x-vercel-ip-longitude")),
+    radiusKm: null,
+  };
+}
+
+async function requestLocation(ip: string): Promise<Location | null> {
+  const account = process.env.MAXMIND_ACCOUNT_ID?.trim();
+  const key = process.env.MAXMIND_LICENSE_KEY?.trim();
+  if (!account || !key) return null;
+  try {
+    const authorization = "Basic " + Buffer.from(account + ":" + key).toString("base64");
+    const response = await fetch("https://geolite.info/geoip/v2.1/city/" + encodeURIComponent(ip), {
       cache: "no-store", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(1500),
-      headers: {"User-Agent": "Fairways.Tech-Visit-Tracker/2.0"},
+      headers: {Authorization: authorization, "User-Agent": "Fairways.Tech-Visit-Tracker/2.0"},
     });
-    if (response.status === 429) rateLimitedUntil = Date.now() + 60_000;
+    if (response.status === 402 || response.status === 429) rateLimitedUntil = Date.now() + 60_000;
     if (!response.ok) return null;
     const data = await response.json();
-    if (!data || data.error || typeof data.ip !== "string" || normalizedAddress(data.ip) !== ip) return null;
-    const city = label(data.city);
-    if (!city) return null;
-    return {area: [city, label(data.region), label(data.country_name ?? data.country)].filter(Boolean).join(", "),
-      network: label(data.org), mapLink: ipMapLink(data.latitude, data.longitude)};
+    const traits = data?.traits;
+    if (typeof traits?.ip_address !== "string" || normalizedAddress(traits.ip_address) !== ip) return null;
+    const region = Array.isArray(data.subdivisions) ? data.subdivisions.at(-1) : null;
+    const location = data.location;
+    const asn = traits.autonomous_system_number;
+    const radius = location?.accuracy_radius;
+    const result = {
+      city: label(data.city?.names?.en),
+      region: label(region?.names?.en),
+      country: label(data.country?.names?.en ?? data.country?.iso_code),
+      network: label(traits.autonomous_system_organization),
+      asn: Number.isInteger(asn) && asn > 0 && asn <= 4294967295 ? "AS" + asn : "",
+      mapLink: ipMapLink(location?.latitude, location?.longitude),
+      radiusKm: Number.isSafeInteger(radius) && radius > 0 ? radius : null,
+    };
+    return result.city || result.region || result.country || result.mapLink ? result : null;
   } catch {
     return null;
   }
 }
 
-export function lookupCorporateIpLocation(address: string): Promise<Location | null> {
+export function lookupIpLocation(address: string): Promise<Location | null> {
   const ip = normalizedAddress(address);
   const family = isIP(ip) === 4 ? "ipv4" : "ipv6";
   if (!ip || privateOrReserved.check(ip, family) || (family === "ipv6" && !globalV6.check(ip, family))) {

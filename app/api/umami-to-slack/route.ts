@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 import {
   clarityStatusSlackLine,
@@ -8,6 +9,7 @@ import {
 import { parseUserAgent } from "@/lib/parseUserAgent";
 import { reverseGeocodeGoogleFormattedAddress } from "@/lib/reverseGeocodeGoogleFormattedAddress";
 import { getVisitTrackingDb } from "@/lib/visitTrackingDb";
+import { lookupIpLocation, vercelIpLocation } from "@/lib/corporateIpLocation";
 
 export const runtime = "nodejs";
 
@@ -123,29 +125,6 @@ function getClientIp(req: NextRequest): string | null {
   return null;
 }
 
-async function lookupIpGeo(clientIp: string | null) {
-  const empty = { city: "", region: "", country: "", network: "" };
-  if (!clientIp) return empty;
-  try {
-    const response = await fetch(`https://ipapi.co/${encodeURIComponent(clientIp)}/json/`, {
-      cache: "no-store",
-      headers: { "User-Agent": "Fairways.Tech-Visit-Tracker/2.0" },
-    });
-    if (!response.ok) return empty;
-    const data = await response.json() as Record<string, unknown>;
-    if (data.error) return empty;
-    return {
-      city: text(data.city, 120),
-      region: text(data.region, 120),
-      country: text(data.country_name ?? data.country, 120),
-      network: text(data.org, 180),
-    };
-  } catch (error) {
-    console.warn("[VISIT_TRACKER] IP geolocation failed", error);
-    return empty;
-  }
-}
-
 function environmentLabel(hostname: string) {
   const environment = process.env.VERCEL_ENV ||
     (hostname === "localhost" || hostname === "127.0.0.1" ? "development" : "unknown");
@@ -205,7 +184,7 @@ async function sendSlack(blocks: unknown[], fallbackText: string) {
   const response = await fetch(webhook, {
     method: "POST",
     headers: { "Content-Type": "application/json; charset=utf-8" },
-    body: JSON.stringify({ text: fallbackText, blocks }),
+    body: JSON.stringify({ text: fallbackText, blocks, unfurl_links: false, unfurl_media: false }),
   });
   if (!response.ok) {
     console.error(`[VISIT_TRACKER] Slack rejected notification: ${response.status}`);
@@ -269,14 +248,17 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
     return NextResponse.json({ error: "Invalid tracker payload" }, { status: 400 });
   }
 
-  const clientIp = getClientIp(req);
+  const edgeIp = req.headers.get("x-vercel-forwarded-for")?.trim() ?? "";
+  const observedIp = isIP(edgeIp) ? edgeIp : getClientIp(req);
+  const clientIp = observedIp && isIP(observedIp) ? observedIp : null;
   const userAgent = req.headers.get("user-agent");
-  const { browser, device, os, isBot } = parseUserAgent(userAgent);
+  const { browser, device, model, os, isBot } = parseUserAgent(userAgent, req.headers.get("sec-ch-ua-model"));
   const hostname = text(body.hostname, 255);
   const environment = environmentLabel(hostname);
   const utm = cleanUtm(body.utm);
   const clarity = cleanClarity(body.clarity);
-  const geo = await lookupIpGeo(clientIp);
+  const lookup = process.env.VERCEL === "1" ? await lookupIpLocation(edgeIp) : null;
+  const geo = lookup ?? vercelIpLocation(req.headers);
   const sql = getVisitTrackingDb();
   const visitorBefore = rows<{ id: string }>(await sql`
     select id from tracker_visitors where id = ${body.visitorId} limit 1
@@ -404,10 +386,13 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
   const duration = durationText(session.started_at, session.last_seen_at);
   const location = [geo.city, geo.region, geo.country].filter(Boolean).join(", ") || "Location unknown";
   const locationDetails = [
-    "IP-based estimate",
+    lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : location === "Location unknown" && !geo.mapLink ? "" : "IP-based estimate (Vercel)",
     clientIp ? `IP: ${clientIp}` : "",
-    slackEscape(geo.network),
-  ].filter(Boolean).join(" • ");
+    geo.network ? `Network: ${slackEscape(geo.network)}` : "",
+    geo.asn ? `ASN: ${geo.asn}` : "",
+    geo.mapLink ? `🗺️ IP-based coordinates: ${geo.mapLink}` : "",
+    geo.mapLink && geo.radiusKm ? `Estimated radius: ${geo.radiusKm} km` : "",
+  ].filter(Boolean).join("\n");
   const sourceDetails = [
     Object.keys(utm).length ? utmText(utm) : "",
     body.actionLabel ? `Action: ${slackEscape(text(body.actionLabel, 160))}` : "",
@@ -424,7 +409,7 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
   ].filter(Boolean).join("\n");
   const blocks = [
     { type: "header", text: { type: "plain_text", text: `${titleEmoji} ${title}`, emoji: true } },
-    { type: "context", elements: [{ type: "mrkdwn", text: `${environment.badge} • ${deviceEmoji} ${device} • ${browser} • ${amsterdamTime(body.occurredAt)} • ${status} • session #${sessionNumber}` }] },
+    { type: "context", elements: [{ type: "mrkdwn", text: [environment.badge, `${deviceEmoji} ${device} • ${browser}`, model && `Model: ${model}`, amsterdamTime(body.occurredAt), `${status} • session #${sessionNumber}`].filter(Boolean).join("\n") }] },
     { type: "section", text: { type: "mrkdwn", text: `*🧭 Journey*\n${route}${duration !== "0s" ? `\n⏱️ ${duration}` : ""}${isBot ? "\n🤖 Likely bot" : ""}${session.converted ? "\n🎯 High intent" : ""}` } },
     { type: "section", text: { type: "mrkdwn", text: `*📍 ${slackEscape(location)}*\n${locationDetails}` } },
     { type: "section", text: { type: "mrkdwn", text: `*🌐 ${slackEscape(source)}*${sourceDetails ? `\n${sourceDetails}` : ""}` } },
