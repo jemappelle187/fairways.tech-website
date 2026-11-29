@@ -1,7 +1,7 @@
 import {isIP} from "node:net";
 import {randomUUID} from "node:crypto";
 import {parseUserAgent} from "./parseUserAgent";
-import {ipMapLink, lookupCorporateIpLocation} from "./corporateIpLocation";
+import {lookupIpLocation, vercelIpLocation} from "./corporateIpLocation";
 
 const origin = "https://dev.fairways.tech";
 const cors = {
@@ -129,17 +129,6 @@ function withinBudget(ip: string) {
   return true;
 }
 
-function geoPart(headers: Headers, key: string) {
-  const raw = headers.get(key);
-  if (!raw || raw.length > 200) return "";
-  try {
-    return decodeURIComponent(raw).replace(/[^\p{L}\p{N} .,'’-]/gu, "").trim().slice(0, 70);
-  } catch {
-    return "";
-  }
-}
-
-const countryNames = new Intl.DisplayNames(["en"], {type: "region"});
 const messageTime = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Europe/Amsterdam", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit",
 });
@@ -152,14 +141,18 @@ function context(text: string) {
 }
 
 async function slackPayload(data: VisitBatch, headers: Headers, ip: string) {
-  const {device, browser, os, isBot} = parseUserAgent(headers.get("user-agent"));
-  const country = geoPart(headers, "x-vercel-ip-country");
-  const lookup = await lookupCorporateIpLocation(ip);
-  const area = lookup?.area || [geoPart(headers, "x-vercel-ip-city"), geoPart(headers, "x-vercel-ip-country-region"),
-    /^[A-Z]{2}$/.test(country) ? countryNames.of(country) : country].filter(Boolean).join(", ");
-  const map = lookup ? lookup.mapLink : ipMapLink(headers.get("x-vercel-ip-latitude"), headers.get("x-vercel-ip-longitude"));
-  const locationDetails = ["IP-based estimate", "IP: " + ip, lookup?.network,
-    lookup ? "Source: ipapi.co" : (area || map) ? "Source: Vercel" : ""].filter(Boolean).join(" • ");
+  const {device, browser, model, os, isBot} = parseUserAgent(headers.get("user-agent"), headers.get("sec-ch-ua-model"));
+  const lookup = await lookupIpLocation(ip);
+  const geo = lookup ?? vercelIpLocation(headers);
+  const area = [geo.city, geo.region, geo.country].filter(Boolean).join(", ").replace(/&/g, "&amp;");
+  const locationDetails = [
+    lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
+    "IP: " + ip,
+    geo.network && "Network: " + geo.network.replace(/&/g, "&amp;"),
+    geo.asn && "ASN: " + geo.asn,
+    geo.mapLink && "🗺️ IP-based coordinates: " + geo.mapLink,
+    geo.mapLink && geo.radiusKm && "Estimated radius: " + geo.radiusKm + " km",
+  ].filter(Boolean).join("\n");
   const deviceIcon = isBot ? "🤖" : /iPhone|iPad|Android/.test(device) ? "📱" : "💻";
   const first = data.events[0].event;
   const last = data.events[data.events.length - 1].event;
@@ -186,11 +179,10 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string) {
     text: "🟠 DEV " + eventNames[first] + " on dev.fairways.tech",
     blocks: [
       {type: "header", text: {type: "plain_text", text: title, emoji: true}},
-      context(["🟠 DEV", "dev.fairways.tech", deviceIcon + " " + device, browser, messageTime.format(new Date())].join(" • ")),
+      context(["🟠 DEV • dev.fairways.tech", deviceIcon + " " + device + " • " + browser, model && "Model: " + model, messageTime.format(new Date())].filter(Boolean).join("\n")),
       section("*🧭 Journey*\n" + journey.join("\n")),
       ...emails,
-      section("*📍 " + (area || (map ? "Approximate location" : "Location unavailable")) + "*\n" + locationDetails +
-        (map ? "\n🗺️ IP-based coordinates: " + map : "")),
+      section("*📍 " + (area || (geo.mapLink ? "Approximate location" : "Location unavailable")) + "*\n" + locationDetails),
       ...(data.source ? [section("*🌐 " + sources[data.source] + "*" + (data.hasCampaign ? "\nCampaign link" : ""))] : []),
       context("⚙️ " + details + "\n_Session: \`" + data.visit.slice(0, 8) + "…\` • Event: \`" + eventId.slice(0, 8) + "…\`_"),
     ],

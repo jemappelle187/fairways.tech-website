@@ -1,6 +1,12 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  async headers() {
+    return ['/', '/about', '/impact', '/team', '/privacy', '/cookies', '/terms', '/disclaimer'].map(source => ({
+      source,
+      headers: [{ key: 'Accept-CH', value: 'Sec-CH-UA-Model' }],
+    }));
+  },
   async redirects() {
     return [
       {
