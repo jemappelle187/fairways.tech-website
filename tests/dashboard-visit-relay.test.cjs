@@ -1,0 +1,88 @@
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const {test} = require("node:test");
+const ts = require("typescript");
+const root = path.resolve(__dirname, "..");
+
+// Runs the real route code with its own parsers. Only outbound requests are fixtures.
+function load(filename, modules = new Map()) {
+  if (modules.has(filename)) return modules.get(filename);
+  const {outputText} = ts.transpileModule(fs.readFileSync(path.join(root, filename + ".ts"), "utf8"),
+    {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}});
+  const exports = {};
+  modules.set(filename, exports);
+  new Function("require", "exports", outputText)(name => name.startsWith("./") ? load(path.join(path.dirname(filename), name), modules) : require(name), exports);
+  return exports;
+}
+const pair = crypto.generateKeyPairSync("rsa", {modulusLength: 2048});
+const other = crypto.generateKeyPairSync("rsa", {modulusLength: 2048});
+const jwk = {...pair.publicKey.export({format: "jwk"}), kid: "k1", alg: "RS256", use: "sig"};
+const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+function token(change = {}, key = pair.privateKey, head = {alg: "RS256", kid: "k1"}) {
+  const now = Math.floor(Date.now() / 1000);
+  const body = encode(head) + "." + encode({iss: "https://accounts.google.com", aud: "https://fairways.tech/api/corporate-visit",
+    sub: "100946841038554723102", iat: now, exp: now + 3600, ...change});
+  return "Bearer " + body + "." + crypto.sign("RSA-SHA256", Buffer.from(body), key).toString("base64url");
+}
+const visitor = "2a02:a420:1::7";
+const payload = {visit: "0b9f7a52-1c0e-4f6a-9d55-3c2b1a4e5f60", firstStep: 1, source: "direct", path: "/",
+  events: [{event: "visit", page: "entry"}]};
+
+async function send(t, headers, body = payload) {
+  const env = {VERCEL: "1", MAXMIND_ACCOUNT_ID: "fake", MAXMIND_LICENSE_KEY: "fake",
+    SLACK_WEBHOOK_URL_DEV: "https://hooks.slack.com/services/T/B/fixture"};
+  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    url = String(url);
+    calls.push({url, body: options?.body});
+    if (url.includes("oauth2/v3/certs")) return Response.json({keys: [jwk]});
+    if (url.startsWith("https://geolite.info/")) return Response.json({traits: {ip_address: decodeURIComponent(url.split("/").at(-1))},
+      city: {names: {en: "The Hague"}}, country: {names: {en: "Netherlands"}}, location: {latitude: 52.08, longitude: 4.31, accuracy_radius: 10}});
+    return new Response("ok");
+  };
+  t.after(() => {for (const key in env) saved[key] === undefined ? delete process.env[key] : process.env[key] = saved[key];});
+  try {
+    const response = await load("lib/corporateVisit").receiveVisit(new Request("https://fairways.tech/api/corporate-visit", {
+      method: "POST", headers: {"content-type": "application/json", "x-vercel-forwarded-for": "8.8.8.8",
+        "x-vercel-ip-city": "Groningen", "x-vercel-ip-country": "NL", ...headers}, body: JSON.stringify(body)}));
+    return {status: response.status, calls, slack: calls.find(call => call.url.includes("hooks.slack.com"))?.body ?? ""};
+  } finally {globalThis.fetch = original;}
+}
+
+test("the dashboard server passes on the visitor's IPv6 address", async t => {
+  const {status, slack, calls} = await send(t, {authorization: token(), "x-fairways-visitor-ip": visitor});
+  assert.equal(status, 204);
+  assert.match(slack, /IP: 2a02:a420:1::7/);
+  assert.match(slack, /Estimated location: The Hague, Netherlands \(within about 10 km\)/);
+  assert.ok(!JSON.stringify(calls).includes("8.8.8.8"));
+});
+test("the server's own location is never shown as the visitor's", async t => {
+  const {slack} = await send(t, {authorization: token(), "x-fairways-visitor-ip": "fd00::1"});
+  assert.doesNotMatch(slack, /Groningen/);
+});
+test("forged, expired and foreign tokens are refused before anything is sent", async t => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const authorization of [token({}, other.privateKey), token({sub: "1"}), token({aud: "https://example.com"}), token({iss: "x"}),
+    token({exp: now - 1}), token({exp: now + 90000}), token({}, pair.privateKey, {alg: "none", kid: "k1"}), token({}, pair.privateKey, {alg: "RS256", kid: "k2"}),
+    "Bearer x", "Basic x", ""]) {
+    const result = await send(t, {authorization, origin: "https://dev.fairways.tech", "x-fairways-visitor-ip": visitor});
+    assert.equal(result.status, 403, authorization.slice(0, 20));
+    assert.equal(result.slack, "");
+  }
+});
+test("a browser keeps working but cannot supply an address", async t => {
+  const {status, slack} = await send(t, {origin: "https://dev.fairways.tech", "x-fairways-visitor-ip": visitor});
+  assert.equal(status, 204);
+  assert.match(slack, /IP: 8\.8\.8\.8/);
+  assert.doesNotMatch(slack, /2a02/);
+  assert.equal((await send(t, {origin: "https://example.com"})).status, 403);
+});
+test("a relayed request without a valid address or body is refused", async t => {
+  assert.equal((await send(t, {authorization: token()})).status, 503);
+  assert.equal((await send(t, {authorization: token(), "x-fairways-visitor-ip": visitor}, {...payload, ip: "1.1.1.1"})).status, 400);
+});

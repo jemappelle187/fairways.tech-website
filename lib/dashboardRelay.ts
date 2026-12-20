@@ -1,0 +1,47 @@
+import {createPublicKey, verify, type JsonWebKey} from "node:crypto";
+
+// The dashboard server proves itself with a short-lived token that Google signs for its own
+// service identity. There is no shared secret to store, rotate or leak.
+export const relayAudience = "https://fairways.tech/api/corporate-visit";
+const dashboardIdentity = "100946841038554723102";
+const keysUrl = "https://www.googleapis.com/oauth2/v3/certs";
+type SigningKey = JsonWebKey & {kid?: string};
+let keys: SigningKey[] = [];
+let readAt = 0;
+
+async function signingKey(kid: string) {
+  const age = Date.now() - readAt;
+  const known = keys.find(key => key.kid === kid);
+  if (known && age < 3_600_000) return known;
+  // An unknown key id may ask for fresh keys at most once a minute.
+  if (age < 60_000) return known;
+  readAt = Date.now();
+  const response = await fetch(keysUrl, {redirect: "error", cache: "no-store", signal: AbortSignal.timeout(3000)});
+  if (!response.ok) throw new Error("KEYS_UNAVAILABLE");
+  const data = await response.json();
+  if (Array.isArray(data?.keys)) keys = data.keys;
+  return keys.find(key => key.kid === kid);
+}
+
+const part = (value: string) => JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+
+export async function fromDashboardServer(authorization: string | null) {
+  const token = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(authorization ?? "")?.[1];
+  if (!token || token.length > 4096) return false;
+  try {
+    const [head, claims, signature] = token.split(".");
+    const {alg, kid} = part(head);
+    if (alg !== "RS256" || typeof kid !== "string") return false;
+    const value = part(claims);
+    const now = Date.now() / 1000;
+    // Cheap checks first, so an arbitrary token cannot cause a key request.
+    if (value.iss !== "https://accounts.google.com" || value.aud !== relayAudience || value.sub !== dashboardIdentity ||
+        typeof value.exp !== "number" || value.exp <= now || value.exp > now + 7200 ||
+        typeof value.iat !== "number" || value.iat > now + 300) return false;
+    const key = await signingKey(kid);
+    return !!key && verify("RSA-SHA256", Buffer.from(head + "." + claims),
+      createPublicKey({key, format: "jwk"}), Buffer.from(signature, "base64url"));
+  } catch {
+    return false;
+  }
+}

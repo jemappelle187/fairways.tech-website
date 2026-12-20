@@ -2,6 +2,7 @@ import {isIP} from "node:net";
 import {randomUUID} from "node:crypto";
 import {parseUserAgent} from "./parseUserAgent";
 import {lookupIpLocation, vercelIpLocation} from "./corporateIpLocation";
+import {fromDashboardServer} from "./dashboardRelay";
 
 const origin = "https://dev.fairways.tech";
 const cors = {
@@ -140,18 +141,20 @@ function context(text: string) {
   return {type: "context", elements: [{type: "mrkdwn", text, verbatim: true}]};
 }
 
-async function slackPayload(data: VisitBatch, headers: Headers, ip: string) {
+async function slackPayload(data: VisitBatch, headers: Headers, ip: string, relayed: boolean) {
   const {device, browser, model, os, isBot} = parseUserAgent(headers.get("user-agent"), headers.get("sec-ch-ua-model"));
   const lookup = await lookupIpLocation(ip);
-  const geo = lookup ?? vercelIpLocation(headers);
+  const geo = lookup ?? vercelIpLocation(relayed ? new Headers() : headers);
   const area = [geo.city, geo.region, geo.country].filter(Boolean).join(", ").replace(/&/g, "&amp;");
+  const locationTitle = area || geo.mapLink
+    ? "Estimated location: " + (area || "see coordinates") + (geo.radiusKm ? " (within about " + geo.radiusKm + " km)" : "")
+    : "Location unavailable";
   const locationDetails = [
     lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
     "IP: " + ip,
     geo.network && "Network: " + geo.network.replace(/&/g, "&amp;"),
     geo.asn && "ASN: " + geo.asn,
     geo.mapLink && "🗺️ IP-based coordinates: " + geo.mapLink,
-    geo.mapLink && geo.radiusKm && "Estimated radius: " + geo.radiusKm + " km",
   ].filter(Boolean).join("\n");
   const deviceIcon = isBot ? "🤖" : /iPhone|iPad|Android/.test(device) ? "📱" : "💻";
   const first = data.events[0].event;
@@ -182,7 +185,7 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string) {
       context(["🟠 DEV • dev.fairways.tech", deviceIcon + " " + device + " • " + browser, model && "Model: " + model, messageTime.format(new Date())].filter(Boolean).join("\n")),
       section("*🧭 Journey*\n" + journey.join("\n")),
       ...emails,
-      section("*📍 " + (area || (geo.mapLink ? "Approximate location" : "Location unavailable")) + "*\n" + locationDetails),
+      section("*📍 " + locationTitle + "*\n" + locationDetails),
       ...(data.source ? [section("*🌐 " + sources[data.source] + "*" + (data.hasCampaign ? "\nCampaign link" : ""))] : []),
       context("⚙️ " + details + "\n_Session: \`" + data.visit.slice(0, 8) + "…\` • Event: \`" + eventId.slice(0, 8) + "…\`_"),
     ],
@@ -221,13 +224,18 @@ async function postToSlack(webhook: string, body: string) {
 }
 
 export async function receiveVisit(request: Request) {
-  if (!browserRequest(request)) return new Response(null, {status: 403, headers: {"Cache-Control": "no-store"}});
+  // The dashboard reaches visitors over IPv6 as well; this site has IPv4 only. Its server may
+  // therefore pass on the address it saw. A browser can never supply an address itself.
+  const relayed = request.headers.has("authorization");
+  if (relayed ? !(await fromDashboardServer(request.headers.get("authorization"))) : !browserRequest(request)) {
+    return new Response(null, {status: 403, headers: {"Cache-Control": "no-store"}});
+  }
   const reply = (status: number) => new Response(null, {status, headers: cors});
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return reply(415);
   const data = await readEvent(request);
   if (!data) return reply(400);
-  // Only Vercel's edge-provided address is used. No IP/host/location is accepted in the payload.
-  const ip = request.headers.get("x-vercel-forwarded-for")?.trim() ?? "";
+  // Only an edge-observed address is used. No IP/host/location is accepted in the payload.
+  const ip = request.headers.get(relayed ? "x-fairways-visitor-ip" : "x-vercel-forwarded-for")?.trim() ?? "";
   if (process.env.VERCEL !== "1" || !isIP(ip)) return reply(503);
   if (!withinBudget(ip)) return reply(429);
 
@@ -240,6 +248,6 @@ export async function receiveVisit(request: Request) {
     console.warn("[CORPORATE_VISIT] Invalid DEV webhook configuration");
     return reply(503);
   }
-  const sent = await postToSlack(webhook, JSON.stringify(await slackPayload(data, request.headers, ip)));
+  const sent = await postToSlack(webhook, JSON.stringify(await slackPayload(data, request.headers, ip, relayed)));
   return reply(sent ? 204 : 502);
 }
