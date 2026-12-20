@@ -116,7 +116,16 @@ async function readEvent(request: Request): Promise<VisitBatch | null> {
 let windowEnd = 0;
 const counts = new Map<string, number>();
 let total = 0;
-function withinBudget(ip: string) {
+// One household or phone holds a whole IPv6 /64, so its addresses share one budget.
+function budgetKey(ip: string) {
+  if (isIP(ip) !== 6) return ip;
+  const [head, tail] = ip.toLowerCase().split("::");
+  const first = head ? head.split(":") : [];
+  const missing = tail === undefined ? 0 : 8 - first.length - (tail ? tail.split(":").length : 0);
+  return [...first, ...Array(Math.max(0, missing)).fill("0")].slice(0, 4).map(part => part.replace(/^0+(?=.)/, "")).join(":");
+}
+function withinBudget(address: string) {
+  const ip = budgetKey(address);
   const now = Date.now();
   if (now >= windowEnd) {
     windowEnd = now + 60_000;

@@ -8,19 +8,29 @@ const keysUrl = "https://www.googleapis.com/oauth2/v3/certs";
 type SigningKey = JsonWebKey & {kid?: string};
 let keys: SigningKey[] = [];
 let readAt = 0;
+let nextRead = 0;
+let reading: Promise<void> | null = null;
 
-async function signingKey(kid: string) {
-  const age = Date.now() - readAt;
-  const known = keys.find(key => key.kid === kid);
-  if (known && age < 3_600_000) return known;
-  // An unknown key id may ask for fresh keys at most once a minute.
-  if (age < 60_000) return known;
-  readAt = Date.now();
+async function readKeys() {
+  // An unknown key id may ask for fresh keys at most once a minute, a failed read again after five seconds.
+  nextRead = Date.now() + 5_000;
   const response = await fetch(keysUrl, {redirect: "error", cache: "no-store", signal: AbortSignal.timeout(3000)});
   if (!response.ok) throw new Error("KEYS_UNAVAILABLE");
   const data = await response.json();
-  if (Array.isArray(data?.keys)) keys = data.keys;
-  return keys.find(key => key.kid === kid);
+  if (!Array.isArray(data?.keys)) throw new Error("KEYS_UNAVAILABLE");
+  keys = data.keys;
+  readAt = Date.now();
+  nextRead = readAt + 60_000;
+}
+
+async function signingKey(kid: string) {
+  const find = () => keys.find(key => key.kid === kid);
+  if (find() && Date.now() - readAt < 3_600_000) return find();
+  if (reading || Date.now() >= nextRead) {
+    reading ??= readKeys().finally(() => {reading = null;});
+    await reading;
+  }
+  return find();
 }
 
 const part = (value: string) => JSON.parse(Buffer.from(value, "base64url").toString("utf8"));

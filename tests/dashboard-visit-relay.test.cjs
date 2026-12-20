@@ -30,7 +30,7 @@ const visitor = "2a02:a420:1::7";
 const payload = {visit: "0b9f7a52-1c0e-4f6a-9d55-3c2b1a4e5f60", firstStep: 1, source: "direct", path: "/",
   events: [{event: "visit", page: "entry"}]};
 
-async function send(t, headers, body = payload) {
+async function send(t, headers, body = payload, modules = new Map()) {
   const env = {VERCEL: "1", MAXMIND_ACCOUNT_ID: "fake", MAXMIND_LICENSE_KEY: "fake",
     SLACK_WEBHOOK_URL_DEV: "https://hooks.slack.com/services/T/B/fixture"};
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -47,7 +47,7 @@ async function send(t, headers, body = payload) {
   };
   t.after(() => {for (const key in env) saved[key] === undefined ? delete process.env[key] : process.env[key] = saved[key];});
   try {
-    const response = await load("lib/corporateVisit").receiveVisit(new Request("https://fairways.tech/api/corporate-visit", {
+    const response = await load("lib/corporateVisit", modules).receiveVisit(new Request("https://fairways.tech/api/corporate-visit", {
       method: "POST", headers: {"content-type": "application/json", "x-vercel-forwarded-for": "8.8.8.8",
         "x-vercel-ip-city": "Groningen", "x-vercel-ip-country": "NL", ...headers}, body: JSON.stringify(body)}));
     return {status: response.status, calls, slack: calls.find(call => call.url.includes("hooks.slack.com"))?.body ?? ""};
@@ -81,6 +81,20 @@ test("a browser keeps working but cannot supply an address", async t => {
   assert.match(slack, /IP: 8\.8\.8\.8/);
   assert.doesNotMatch(slack, /2a02/);
   assert.equal((await send(t, {origin: "https://example.com"})).status, 403);
+});
+test("two first visits at the same moment both arrive, and one /64 shares a budget", async t => {
+  const modules = new Map();
+  const original = globalThis.fetch;
+  t.after(() => {globalThis.fetch = original;});
+  const relay = load("lib/dashboardRelay", modules);
+  let reads = 0;
+  globalThis.fetch = async () => {reads++; await new Promise(r => setTimeout(r, 20)); return Response.json({keys: [jwk]});};
+  assert.deepEqual(await Promise.all([relay.fromDashboardServer(token()), relay.fromDashboardServer(token())]), [true, true]);
+  assert.equal(reads, 1);
+  const statuses = [];
+  for (let i = 1; i <= 121; i++) statuses.push((await send(t, {authorization: token(), "x-fairways-visitor-ip": "2a02:a420:1::" + i.toString(16)}, payload, modules)).status);
+  assert.deepEqual([statuses[119], statuses[120]], [204, 429]);
+  assert.equal((await send(t, {authorization: token(), "x-fairways-visitor-ip": "2a02:a420:1:1::1"}, payload, modules)).status, 204);
 });
 test("a relayed request without a valid address or body is refused", async t => {
   assert.equal((await send(t, {authorization: token()})).status, 503);
