@@ -57,7 +57,7 @@ async function send(t, headers, body = payload, modules = new Map()) {
 test("the dashboard server passes on the visitor's IPv6 address", async t => {
   const {status, slack, calls} = await send(t, {authorization: token(), "x-fairways-visitor-ip": visitor});
   assert.equal(status, 204);
-  assert.match(slack, /IP: 2a02:a420:1::7/);
+  assert.match(slack, /IP: `2a02:a420:1::7`/);
   assert.match(slack, /Estimated location: The Hague, Netherlands \(within about 10 km\)/);
   assert.ok(!JSON.stringify(calls).includes("8.8.8.8"));
 });
@@ -78,7 +78,7 @@ test("forged, expired and foreign tokens are refused before anything is sent", a
 test("a browser keeps working but cannot supply an address", async t => {
   const {status, slack} = await send(t, {origin: "https://dev.fairways.tech", "x-fairways-visitor-ip": visitor});
   assert.equal(status, 204);
-  assert.match(slack, /IP: 8\.8\.8\.8/);
+  assert.match(slack, /IP: `8\.8\.8\.8`/);
   assert.doesNotMatch(slack, /2a02/);
   assert.equal((await send(t, {origin: "https://example.com"})).status, 403);
 });

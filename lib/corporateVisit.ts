@@ -160,7 +160,8 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string, rela
     : "Location unavailable";
   const locationDetails = [
     lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
-    "IP: " + ip,
+    // As code, because Slack reads parts of an IPv6 address as emoji names.
+    "IP: `" + ip + "`",
     geo.network && "Network: " + geo.network.replace(/&/g, "&amp;"),
     geo.asn && "ASN: " + geo.asn,
     geo.mapLink && "🗺️ IP-based coordinates: " + geo.mapLink,
