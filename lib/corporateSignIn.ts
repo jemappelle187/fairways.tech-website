@@ -1,0 +1,79 @@
+import {isIP} from "node:net";
+import {fromIdentityServer} from "./dashboardRelay";
+import {lookupIpLocation} from "./corporateIpLocation";
+import {postToSlack} from "./corporateVisit";
+
+// Only the Fairways identity server may report a sign-in attempt; a browser cannot reach this channel.
+const headings = {
+  SIGNED_IN: "✅ Signed in",
+  CODE_REQUIRED: "🔐 Password accepted - email code required",
+  WRONG_DETAILS: "⚠️ Sign-in failed - wrong email or password",
+  TOO_MANY_ATTEMPTS: "⛔ Sign-in blocked - too many attempts",
+  ACCOUNT_DISABLED: "⛔ Sign-in refused - account disabled",
+  MORE_FAILURES: "⚠️ More failed sign-ins",
+} as const;
+const platforms: Record<string, string> = {IOS: "iOS", ANDROID: "Android", MACOS: "macOS", WINDOWS: "Windows", LINUX: "Linux", CHROMEOS: "ChromeOS"};
+const activity = "https://dev.fairways.tech/sign-in-activity";
+type Notice = {outcome: keyof typeof headings; client: "WEB_BROWSER" | "MOBILE_APP"; platform: string; deviceType: string;
+  account: string | null; at: number; ip: string | null};
+
+export function readNotice(value: unknown): Notice | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  const keys = ["outcome", "client", "platform", "deviceType", "account", "at", "ip"];
+  if (Object.keys(v).length !== keys.length || !keys.every(key => key in v)) return null;
+  if (typeof v.outcome !== "string" || !Object.hasOwn(headings, v.outcome)) return null;
+  if (v.client !== "WEB_BROWSER" && v.client !== "MOBILE_APP") return null;
+  if (typeof v.platform !== "string" || !/^[A-Z_]{2,20}$/.test(v.platform)) return null;
+  if (typeof v.deviceType !== "string" || !/^[A-Z_]{2,20}$/.test(v.deviceType)) return null;
+  if (v.account !== null && (typeof v.account !== "string" || !/^[^\s@*<>&|`]\*\*\*@[A-Za-z0-9.-]{1,253}$/.test(v.account))) return null;
+  if (typeof v.at !== "number" || !Number.isSafeInteger(v.at) || Math.abs(v.at - Date.now()) > 86_400_000) return null;
+  if (v.ip !== null && (typeof v.ip !== "string" || !isIP(v.ip))) return null;
+  return v as Notice;
+}
+
+const when = (at: number) => {
+  const d = new Date(at);
+  const date = new Intl.DateTimeFormat("en-GB", {timeZone: "UTC", day: "numeric", month: "long", year: "numeric"}).format(d);
+  return date + " at " + d.toISOString().slice(11, 16) + " UTC";
+};
+const label = (value: string) => platforms[value] ?? value.charAt(0) + value.slice(1).toLowerCase().replace(/_/g, " ");
+
+export async function signInMessage(n: Notice) {
+  const where = (n.client === "MOBILE_APP" ? "📱 App" : "💻 Dashboard") + " - " + label(n.platform);
+  const blocks: object[] = [
+    {type: "header", text: {type: "plain_text", text: headings[n.outcome], emoji: true}},
+    {type: "context", elements: [{type: "mrkdwn", verbatim: true, text: "🟠 DEV - dev.fairways.tech\n" + where + "\n" + when(n.at)}]},
+  ];
+  if (n.outcome === "MORE_FAILURES") {
+    blocks.push({type: "section", text: {type: "plain_text", text: "More than 20 failed sign-ins in 10 minutes. Further attempts in this period appear only in Sign-in activity."}});
+  } else {
+    if (n.account) blocks.push({type: "section", text: {type: "plain_text", text: "Account: " + n.account}});
+    const geo = n.ip ? await lookupIpLocation(n.ip) : null;
+    const area = geo ? [geo.city, geo.region, geo.country].filter(Boolean).join(", ") : "";
+    const text = n.ip
+      ? "📍 " + (area ? "Estimated location: " + area + (geo?.radiusKm ? " (within about " + geo.radiusKm + " km)" : "") : "Location unavailable") +
+        "\nIP: " + n.ip + (geo?.network ? "\nNetwork: " + geo.network : "")
+      : "📍 IP address and location appear in Sign-in activity after about 10 minutes.";
+    blocks.push({type: "section", text: {type: "plain_text", text}});
+  }
+  blocks.push({type: "context", elements: [{type: "mrkdwn", verbatim: true, text: "<" + activity + "|Open Sign-in activity>"}]});
+  return {unfurl_links: false, unfurl_media: false, text: "🟠 DEV " + headings[n.outcome], blocks};
+}
+
+export async function receiveSignIn(request: Request) {
+  const reply = (status: number) => new Response(null, {status, headers: {"Cache-Control": "no-store"}});
+  if (!(await fromIdentityServer(request.headers.get("authorization")))) return reply(403);
+  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return reply(415);
+  const raw = await request.text();
+  if (raw.length > 1024) return reply(413);
+  let notice: Notice | null = null;
+  try { notice = readNotice(JSON.parse(raw)); } catch { notice = null; }
+  if (!notice) return reply(400);
+  const webhook = process.env.SLACK_WEBHOOK_URL_DEV;
+  if (!webhook || !/^https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(webhook)) {
+    console.warn("[CORPORATE_SIGN_IN] DEV webhook is not configured");
+    return reply(503);
+  }
+  return reply(await postToSlack(webhook, JSON.stringify(await signInMessage(notice))) ? 204 : 502);
+}

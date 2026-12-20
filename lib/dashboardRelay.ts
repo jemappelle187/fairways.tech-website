@@ -35,7 +35,18 @@ async function signingKey(kid: string) {
 
 const part = (value: string) => JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
 
-export async function fromDashboardServer(authorization: string | null) {
+/** The identity server reports sign-in attempts for the Founder's Slack channel. */
+export const signInAudience = "https://fairways.tech/api/corporate-sign-in";
+const identityServer = "101563679955453789690";
+
+export function fromDashboardServer(authorization: string | null) {
+  return fromGoogleIdentity(authorization, relayAudience, dashboardIdentity);
+}
+export function fromIdentityServer(authorization: string | null) {
+  return fromGoogleIdentity(authorization, signInAudience, identityServer);
+}
+
+async function fromGoogleIdentity(authorization: string | null, audience: string, subject: string) {
   const token = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(authorization ?? "")?.[1];
   if (!token || token.length > 4096) return false;
   try {
@@ -45,7 +56,7 @@ export async function fromDashboardServer(authorization: string | null) {
     const value = part(claims);
     const now = Date.now() / 1000;
     // Cheap checks first, so an arbitrary token cannot cause a key request.
-    if (value.iss !== "https://accounts.google.com" || value.aud !== relayAudience || value.sub !== dashboardIdentity ||
+    if (value.iss !== "https://accounts.google.com" || value.aud !== audience || value.sub !== subject ||
         typeof value.exp !== "number" || value.exp <= now || value.exp > now + 7200 ||
         typeof value.iat !== "number" || value.iat > now + 300) return false;
     const key = await signingKey(kid);

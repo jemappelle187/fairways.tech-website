@@ -229,7 +229,7 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string, rela
   };
 }
 
-async function postToSlack(webhook: string, body: string) {
+export async function postToSlack(webhook: string, body: string) {
   async function post(attempt: number): Promise<Response | undefined> {
     try {
       const result = await fetch(webhook, {
