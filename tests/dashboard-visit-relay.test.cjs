@@ -57,7 +57,8 @@ async function send(t, headers, body = payload, modules = new Map()) {
 test("the dashboard server passes on the visitor's IPv6 address", async t => {
   const {status, slack, calls} = await send(t, {authorization: token(), "x-fairways-visitor-ip": visitor});
   assert.equal(status, 204);
-  assert.match(slack, /IP: `2a02:a420:1::7`/);
+  assert.match(slack, /IP: no numeric address/);
+  assert.doesNotMatch(slack, /2a02/);
   assert.match(slack, /Estimated location: The Hague, Netherlands \(within about 10 km\)/);
   assert.ok(!JSON.stringify(calls).includes("8.8.8.8"));
 });
@@ -78,7 +79,7 @@ test("forged, expired and foreign tokens are refused before anything is sent", a
 test("a browser keeps working but cannot supply an address", async t => {
   const {status, slack} = await send(t, {origin: "https://dev.fairways.tech", "x-fairways-visitor-ip": visitor});
   assert.equal(status, 204);
-  assert.match(slack, /IP: `8\.8\.8\.8`/);
+  assert.match(slack, /IP: 8\.8\.8\.8/);
   assert.doesNotMatch(slack, /2a02/);
   assert.equal((await send(t, {origin: "https://example.com"})).status, 403);
 });
@@ -99,4 +100,32 @@ test("two first visits at the same moment both arrive, and one /64 shares a budg
 test("a relayed request without a valid address or body is refused", async t => {
   assert.equal((await send(t, {authorization: token()})).status, 503);
   assert.equal((await send(t, {authorization: token(), "x-fairways-visitor-ip": visitor}, {...payload, ip: "1.1.1.1"})).status, 400);
+});
+
+test("the location follows IPv6 while the message shows the visitor's own dotted address", async t => {
+  const saved = [process.env.VERCEL, process.env.SLACK_WEBHOOK_URL_DEV];
+  process.env.VERCEL = "1"; process.env.SLACK_WEBHOOK_URL_DEV = "https://hooks.slack.com/services/T/B/fixture";
+  t.after(() => {["VERCEL", "SLACK_WEBHOOK_URL_DEV"].forEach((key, i) => saved[i] === undefined ? delete process.env[key] : process.env[key] = saved[i]);});
+  const site = load("lib/corporateVisit"), url = "https://fairways.tech/api/corporate-visit";
+  const ask = headers => site.visitorNumber(new Request(url, {headers: {origin: "https://dev.fairways.tech", ...headers}}));
+  const address = await ask({"x-vercel-forwarded-for": "203.0.113.9"}).json();
+  assert.equal(address.ip, "203.0.113.9");
+  assert.equal(ask({"x-vercel-forwarded-for": "2a02::1"}).status, 503);
+  assert.equal(ask({origin: "https://example.com", "x-vercel-forwarded-for": "203.0.113.9"}).status, 403);
+  const relay = value => send(t, {authorization: token(), "x-fairways-visitor-ip": visitor}, {...payload, address: value});
+  const shown = await relay(address);
+  assert.equal(shown.status, 204);
+  assert.match(shown.slack, /IP: 203\.0\.113\.9/);
+  assert.match(shown.slack, /The Hague/);
+  assert.ok(shown.calls.some(call => call.url.startsWith("https://geolite.info/") && call.url.includes("2a02")));
+  assert.match((await relay({...address, ip: "198.51.100.4"})).slack, /IP: no numeric address/);
+  const unusable = await relay({ip: "198.51.100.4"});
+  assert.equal(unusable.status, 204);
+  assert.match(unusable.slack, /IP: no numeric address/);
+  process.env.VERCEL = "1"; process.env.SLACK_WEBHOOK_URL_DEV = "https://hooks.slack.com/services/T/B/fixture";
+  const check = (body, caller = "192.0.2.1") => {const text = JSON.stringify(body);
+    return site.checkNumber(new Request(url, {method: "PUT", headers: {"x-vercel-forwarded-for": caller, "content-length": String(text.length)}, body: text}));};
+  assert.equal((await site.checkNumber(new Request(url, {method: "PUT", headers: {"x-vercel-forwarded-for": "192.0.2.1"}, body: "{}"}))).status, 413);
+  assert.deepEqual(await (await check(address)).json(), {ip: "203.0.113.9"});
+  for (const wrong of [{...address, until: address.until + 1}, {...address, until: 1}, {}, null]) assert.equal((await check(wrong)).status, 400);
 });

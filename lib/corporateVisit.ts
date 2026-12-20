@@ -3,6 +3,7 @@ import {randomUUID} from "node:crypto";
 import {parseUserAgent} from "./parseUserAgent";
 import {lookupIpLocation, vercelIpLocation} from "./corporateIpLocation";
 import {fromDashboardServer} from "./dashboardRelay";
+import {issueNumber, verifiedNumber, wellFormed, type VisitorNumber} from "./visitorNumber";
 
 const origin = "https://dev.fairways.tech";
 const cors = {
@@ -41,6 +42,31 @@ function browserRequest(request: Request) {
     new URL(request.url).origin === "https://fairways.tech";
 }
 
+const json = (status: number, body: object, extra: Record<string, string> = cors) =>
+  new Response(JSON.stringify(body), {status, headers: {...extra, "Content-Type": "application/json"}});
+
+/** Gives a dashboard or app visitor their own dotted address with a proof. */
+export function visitorNumber(request: Request) {
+  if (!browserRequest(request)) return new Response(null, {status: 403, headers: {"Cache-Control": "no-store"}});
+  const ip = process.env.VERCEL === "1" ? request.headers.get("x-vercel-forwarded-for")?.trim() ?? "" : "";
+  if (ip && !withinBudget(ip, addressBudget)) return new Response(null, {status: 429, headers: cors});
+  const number = issueNumber(ip);
+  return number ? json(200, number) : new Response(null, {status: 503, headers: cors});
+}
+
+/** The sign-in record keeps a dotted address only after this check. It tells the caller nothing
+ * it did not already have, so it needs no identity of its own. */
+export async function checkNumber(request: Request) {
+  const refused = (status: number) => new Response(null, {status, headers: {"Cache-Control": "no-store"}});
+  const caller = request.headers.get("x-vercel-forwarded-for")?.trim() ?? "";
+  if (process.env.VERCEL !== "1" || !isIP(caller)) return refused(503);
+  if (!withinBudget(caller, checkBudget)) return refused(429);
+  const size = Number(request.headers.get("content-length"));
+  if (!(size > 0 && size <= 512)) return refused(413);
+  const ip = verifiedNumber(await request.json().catch(() => null));
+  return ip ? json(200, {ip}, {"Cache-Control": "no-store"}) : refused(400);
+}
+
 export function preflight(request: Request) {
   if (!browserRequest(request) || request.headers.get("access-control-request-method") !== "POST" ||
       request.headers.get("access-control-request-headers")?.trim().toLowerCase() !== "content-type") {
@@ -58,7 +84,7 @@ const sources = {
 } as const;
 const knownPaths = ["/", "/login", "/dashboard/workspace", "/dashboard/administration", "/dashboard/farmers"];
 type VisitBatch = {visit: string; events: VisitEvent[]; firstStep?: number;
-  source?: keyof typeof sources; path?: string; screen?: string; hasCampaign?: boolean};
+  source?: keyof typeof sources; path?: string; screen?: string; hasCampaign?: boolean; address?: VisitorNumber};
 
 // HTML email input syntax, with the same length bound as the Corporate sign-in form.
 const emailPattern = /^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
@@ -94,7 +120,9 @@ async function readEvent(request: Request): Promise<VisitBatch | null> {
     }
     const data = JSON.parse(new TextDecoder().decode(bytes.subarray(0, offset)));
     if (!data || typeof data !== "object" || Array.isArray(data) ||
-        Object.keys(data).some(key => !["visit", "events", "firstStep", "source", "path", "screen", "hasCampaign"].includes(key))) return null;
+        Object.keys(data).some(key => !["visit", "events", "firstStep", "source", "path", "screen", "hasCampaign", "address"].includes(key))) return null;
+    // Display only: an unusable address is left out, and the visit still counts.
+    if ("address" in data && !wellFormed(data.address)) delete data.address;
     if ("hasCampaign" in data && typeof data.hasCampaign !== "boolean") return null;
     if (("firstStep" in data && (!Number.isSafeInteger(data.firstStep) || data.firstStep < 1 || data.firstStep > 1e9)) ||
         ("source" in data && (typeof data.source !== "string" || !Object.hasOwn(sources, data.source))) ||
@@ -113,9 +141,9 @@ async function readEvent(request: Request): Promise<VisitBatch | null> {
 }
 
 // Best-effort, per warm function instance. A submitted email is a browser claim.
-let windowEnd = 0;
-const counts = new Map<string, number>();
-let total = 0;
+// Addresses and visits are counted apart, so one cannot use up the other.
+const newBudget = () => ({windowEnd: 0, counts: new Map<string, number>(), total: 0});
+const visitBudget = newBudget(), addressBudget = newBudget(), checkBudget = newBudget();
 // One household or phone holds a whole IPv6 /64, so its addresses share one budget.
 function budgetKey(ip: string) {
   if (isIP(ip) !== 6) return ip;
@@ -124,18 +152,18 @@ function budgetKey(ip: string) {
   const missing = tail === undefined ? 0 : 8 - first.length - (tail ? tail.split(":").length : 0);
   return [...first, ...Array(Math.max(0, missing)).fill("0")].slice(0, 4).map(part => part.replace(/^0+(?=.)/, "")).join(":");
 }
-function withinBudget(address: string) {
+function withinBudget(address: string, budget = visitBudget) {
   const ip = budgetKey(address);
   const now = Date.now();
-  if (now >= windowEnd) {
-    windowEnd = now + 60_000;
-    counts.clear();
-    total = 0;
+  if (now >= budget.windowEnd) {
+    budget.windowEnd = now + 60_000;
+    budget.counts.clear();
+    budget.total = 0;
   }
-  const count = counts.get(ip) ?? 0;
-  if (count >= 120 || total >= 600) return false;
-  counts.set(ip, count + 1);
-  total++;
+  const count = budget.counts.get(ip) ?? 0;
+  if (count >= 120 || budget.total >= 600) return false;
+  budget.counts.set(ip, count + 1);
+  budget.total++;
   return true;
 }
 
@@ -160,8 +188,7 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string, rela
     : "Location unavailable";
   const locationDetails = [
     lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
-    // As code, because Slack reads parts of an IPv6 address as emoji names.
-    "IP: `" + ip + "`",
+    "IP: " + (isIP(ip) === 4 ? ip : verifiedNumber(data.address) ?? "no numeric address (IPv6 connection)"),
     geo.network && "Network: " + geo.network.replace(/&/g, "&amp;"),
     geo.asn && "ASN: " + geo.asn,
     geo.mapLink && "🗺️ IP-based coordinates: " + geo.mapLink,
