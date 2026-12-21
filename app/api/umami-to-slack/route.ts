@@ -9,7 +9,7 @@ import {
 import { parseUserAgent } from "@/lib/parseUserAgent";
 import { reverseGeocodeGoogleFormattedAddress } from "@/lib/reverseGeocodeGoogleFormattedAddress";
 import { getVisitTrackingDb } from "@/lib/visitTrackingDb";
-import { lookupIpLocation, vercelIpLocation } from "@/lib/corporateIpLocation";
+import { lookupClaimedIpv6, lookupIpLocation, vercelIpLocation } from "@/lib/corporateIpLocation";
 
 export const runtime = "nodejs";
 
@@ -38,6 +38,7 @@ type SessionEventPayload = BasePayload & {
   targetUrl?: string | null;
   utm?: Record<string, string>;
   clarity?: ClarityStatusPayload;
+  ipv6?: string;
 };
 
 type BrowserGpsPayload = BasePayload & {
@@ -257,7 +258,10 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
   const environment = environmentLabel(hostname);
   const utm = cleanUtm(body.utm);
   const clarity = cleanClarity(body.clarity);
-  const lookup = process.env.VERCEL === "1" ? await lookupIpLocation(edgeIp) : null;
+  const onVercel = process.env.VERCEL === "1";
+  // Vercel accepts IPv4 only. A reported IPv6 address counts only on the observed IPv4 network.
+  const ipv6 = onVercel ? await lookupClaimedIpv6(edgeIp, body.ipv6) : null;
+  const lookup = ipv6?.location ?? (onVercel ? await lookupIpLocation(edgeIp) : null);
   const geo = lookup ?? vercelIpLocation(req.headers);
   const sql = getVisitTrackingDb();
   const visitorBefore = rows<{ id: string }>(await sql`
@@ -311,7 +315,7 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
       ${body.eventId}, ${body.sessionId}, ${body.visitorId}, ${body.eventType},
       ${body.occurredAt}, ${text(body.url, 2000)}, ${text(body.path, 1000)},
       ${text(body.title, 300) || null}, ${text(body.actionLabel, 160) || null},
-      ${text(body.targetUrl, 2000) || null}, ${JSON.stringify({ clarity })}::jsonb
+      ${text(body.targetUrl, 2000) || null}, ${JSON.stringify(ipv6 ? { clarity, ipv6: ipv6.ip } : { clarity })}::jsonb
     ) on conflict (id) do nothing returning id
   `);
   if (!insertedEvent.length) {
@@ -386,8 +390,9 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
   const duration = durationText(session.started_at, session.last_seen_at);
   const location = [geo.city, geo.region, geo.country].filter(Boolean).join(", ") || "Location unknown";
   const locationDetails = [
-    lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : location === "Location unknown" && !geo.mapLink ? "" : "IP-based estimate (Vercel)",
+    lookup ? `${ipv6 ? "IPv6-based" : "IP-based"} estimate (<https://www.maxmind.com|MaxMind GeoLite>)` : location === "Location unknown" && !geo.mapLink ? "" : "IP-based estimate (Vercel)",
     clientIp ? `IP: ${clientIp}` : "",
+    ipv6 ? `IPv6: \`${ipv6.ip}\` (same network as IPv4)` : "",
     geo.network ? `Network: ${slackEscape(geo.network)}` : "",
     geo.asn ? `ASN: ${geo.asn}` : "",
     geo.mapLink ? `🗺️ IP-based coordinates: ${geo.mapLink}` : "",

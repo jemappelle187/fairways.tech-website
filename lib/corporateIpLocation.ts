@@ -131,3 +131,15 @@ export function lookupIpLocation(address: string): Promise<Location | null> {
   void entry.lookup.then(location => { if (!location) entry.expires = Date.now() + 30_000; });
   return entry.lookup;
 }
+
+/**
+ * This site has IPv4 only, so the browser reports the IPv6 address it uses elsewhere. That is a
+ * claim. Its location is used only when it belongs to the same network (ASN) as the IPv4 address
+ * observed at the edge, so a page cannot move a visit to an unrelated network or place.
+ */
+export async function lookupClaimedIpv6(observedIpv4: string, claimed: unknown) {
+  if (isIP(observedIpv4) !== 4 || typeof claimed !== "string" || claimed.length > 64 || isIP(claimed) !== 6) return null;
+  const ip = normalizedAddress(claimed);
+  const [v4, v6] = await Promise.all([lookupIpLocation(observedIpv4), lookupIpLocation(ip)]);
+  return v4?.asn && v6?.asn === v4.asn ? {ip, location: v6} : null;
+}
