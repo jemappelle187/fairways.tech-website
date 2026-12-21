@@ -1,7 +1,9 @@
 import {isIP} from "node:net";
 import {randomUUID} from "node:crypto";
 import {parseUserAgent} from "./parseUserAgent";
-import {ipMapLink, lookupCorporateIpLocation} from "./corporateIpLocation";
+import {lookupIpLocation, vercelIpLocation} from "./corporateIpLocation";
+import {fromDashboardServer} from "./dashboardRelay";
+import {issueNumber, verifiedNumber, wellFormed, type VisitorNumber} from "./visitorNumber";
 
 const origin = "https://dev.fairways.tech";
 const cors = {
@@ -40,6 +42,31 @@ function browserRequest(request: Request) {
     new URL(request.url).origin === "https://fairways.tech";
 }
 
+const json = (status: number, body: object, extra: Record<string, string> = cors) =>
+  new Response(JSON.stringify(body), {status, headers: {...extra, "Content-Type": "application/json"}});
+
+/** Gives a dashboard or app visitor their own dotted address with a proof. */
+export function visitorNumber(request: Request) {
+  if (!browserRequest(request)) return new Response(null, {status: 403, headers: {"Cache-Control": "no-store"}});
+  const ip = process.env.VERCEL === "1" ? request.headers.get("x-vercel-forwarded-for")?.trim() ?? "" : "";
+  if (ip && !withinBudget(ip, addressBudget)) return new Response(null, {status: 429, headers: cors});
+  const number = issueNumber(ip);
+  return number ? json(200, number) : new Response(null, {status: 503, headers: cors});
+}
+
+/** The sign-in record keeps a dotted address only after this check. It tells the caller nothing
+ * it did not already have, so it needs no identity of its own. */
+export async function checkNumber(request: Request) {
+  const refused = (status: number) => new Response(null, {status, headers: {"Cache-Control": "no-store"}});
+  const caller = request.headers.get("x-vercel-forwarded-for")?.trim() ?? "";
+  if (process.env.VERCEL !== "1" || !isIP(caller)) return refused(503);
+  if (!withinBudget(caller, checkBudget)) return refused(429);
+  const size = Number(request.headers.get("content-length"));
+  if (!(size > 0 && size <= 512)) return refused(413);
+  const ip = verifiedNumber(await request.json().catch(() => null));
+  return ip ? json(200, {ip}, {"Cache-Control": "no-store"}) : refused(400);
+}
+
 export function preflight(request: Request) {
   if (!browserRequest(request) || request.headers.get("access-control-request-method") !== "POST" ||
       request.headers.get("access-control-request-headers")?.trim().toLowerCase() !== "content-type") {
@@ -57,7 +84,7 @@ const sources = {
 } as const;
 const knownPaths = ["/", "/login", "/dashboard/workspace", "/dashboard/administration", "/dashboard/farmers"];
 type VisitBatch = {visit: string; events: VisitEvent[]; firstStep?: number;
-  source?: keyof typeof sources; path?: string; screen?: string; hasCampaign?: boolean};
+  source?: keyof typeof sources; path?: string; screen?: string; hasCampaign?: boolean; address?: VisitorNumber};
 
 // HTML email input syntax, with the same length bound as the Corporate sign-in form.
 const emailPattern = /^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
@@ -93,7 +120,9 @@ async function readEvent(request: Request): Promise<VisitBatch | null> {
     }
     const data = JSON.parse(new TextDecoder().decode(bytes.subarray(0, offset)));
     if (!data || typeof data !== "object" || Array.isArray(data) ||
-        Object.keys(data).some(key => !["visit", "events", "firstStep", "source", "path", "screen", "hasCampaign"].includes(key))) return null;
+        Object.keys(data).some(key => !["visit", "events", "firstStep", "source", "path", "screen", "hasCampaign", "address"].includes(key))) return null;
+    // Display only: an unusable address is left out, and the visit still counts.
+    if ("address" in data && !wellFormed(data.address)) delete data.address;
     if ("hasCampaign" in data && typeof data.hasCampaign !== "boolean") return null;
     if (("firstStep" in data && (!Number.isSafeInteger(data.firstStep) || data.firstStep < 1 || data.firstStep > 1e9)) ||
         ("source" in data && (typeof data.source !== "string" || !Object.hasOwn(sources, data.source))) ||
@@ -112,34 +141,32 @@ async function readEvent(request: Request): Promise<VisitBatch | null> {
 }
 
 // Best-effort, per warm function instance. A submitted email is a browser claim.
-let windowEnd = 0;
-const counts = new Map<string, number>();
-let total = 0;
-function withinBudget(ip: string) {
+// Addresses and visits are counted apart, so one cannot use up the other.
+const newBudget = () => ({windowEnd: 0, counts: new Map<string, number>(), total: 0});
+const visitBudget = newBudget(), addressBudget = newBudget(), checkBudget = newBudget();
+// One household or phone holds a whole IPv6 /64, so its addresses share one budget.
+function budgetKey(ip: string) {
+  if (isIP(ip) !== 6) return ip;
+  const [head, tail] = ip.toLowerCase().split("::");
+  const first = head ? head.split(":") : [];
+  const missing = tail === undefined ? 0 : 8 - first.length - (tail ? tail.split(":").length : 0);
+  return [...first, ...Array(Math.max(0, missing)).fill("0")].slice(0, 4).map(part => part.replace(/^0+(?=.)/, "")).join(":");
+}
+function withinBudget(address: string, budget = visitBudget) {
+  const ip = budgetKey(address);
   const now = Date.now();
-  if (now >= windowEnd) {
-    windowEnd = now + 60_000;
-    counts.clear();
-    total = 0;
+  if (now >= budget.windowEnd) {
+    budget.windowEnd = now + 60_000;
+    budget.counts.clear();
+    budget.total = 0;
   }
-  const count = counts.get(ip) ?? 0;
-  if (count >= 120 || total >= 600) return false;
-  counts.set(ip, count + 1);
-  total++;
+  const count = budget.counts.get(ip) ?? 0;
+  if (count >= 120 || budget.total >= 600) return false;
+  budget.counts.set(ip, count + 1);
+  budget.total++;
   return true;
 }
 
-function geoPart(headers: Headers, key: string) {
-  const raw = headers.get(key);
-  if (!raw || raw.length > 200) return "";
-  try {
-    return decodeURIComponent(raw).replace(/[^\p{L}\p{N} .,'’-]/gu, "").trim().slice(0, 70);
-  } catch {
-    return "";
-  }
-}
-
-const countryNames = new Intl.DisplayNames(["en"], {type: "region"});
 const messageTime = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Europe/Amsterdam", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit",
 });
@@ -151,15 +178,21 @@ function context(text: string) {
   return {type: "context", elements: [{type: "mrkdwn", text, verbatim: true}]};
 }
 
-async function slackPayload(data: VisitBatch, headers: Headers, ip: string) {
-  const {device, browser, os, isBot} = parseUserAgent(headers.get("user-agent"));
-  const country = geoPart(headers, "x-vercel-ip-country");
-  const lookup = await lookupCorporateIpLocation(ip);
-  const area = lookup?.area || [geoPart(headers, "x-vercel-ip-city"), geoPart(headers, "x-vercel-ip-country-region"),
-    /^[A-Z]{2}$/.test(country) ? countryNames.of(country) : country].filter(Boolean).join(", ");
-  const map = lookup ? lookup.mapLink : ipMapLink(headers.get("x-vercel-ip-latitude"), headers.get("x-vercel-ip-longitude"));
-  const locationDetails = ["IP-based estimate", "IP: " + ip, lookup?.network,
-    lookup ? "Source: ipapi.co" : (area || map) ? "Source: Vercel" : ""].filter(Boolean).join(" • ");
+async function slackPayload(data: VisitBatch, headers: Headers, ip: string, relayed: boolean) {
+  const {device, browser, model, os, isBot} = parseUserAgent(headers.get("user-agent"), headers.get("sec-ch-ua-model"));
+  const lookup = await lookupIpLocation(ip);
+  const geo = lookup ?? vercelIpLocation(relayed ? new Headers() : headers);
+  const area = [geo.city, geo.region, geo.country].filter(Boolean).join(", ").replace(/&/g, "&amp;");
+  const locationTitle = area || geo.mapLink
+    ? "Estimated location: " + (area || "see coordinates") + (geo.radiusKm ? " (within about " + geo.radiusKm + " km)" : "")
+    : "Location unavailable";
+  const locationDetails = [
+    lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
+    "IP: " + (isIP(ip) === 4 ? ip : verifiedNumber(data.address) ?? "no numeric address (IPv6 connection)"),
+    geo.network && "Network: " + geo.network.replace(/&/g, "&amp;"),
+    geo.asn && "ASN: " + geo.asn,
+    geo.mapLink && "🗺️ IP-based coordinates: " + geo.mapLink,
+  ].filter(Boolean).join("\n");
   const deviceIcon = isBot ? "🤖" : /iPhone|iPad|Android/.test(device) ? "📱" : "💻";
   const first = data.events[0].event;
   const last = data.events[data.events.length - 1].event;
@@ -186,18 +219,17 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string) {
     text: "🟠 DEV " + eventNames[first] + " on dev.fairways.tech",
     blocks: [
       {type: "header", text: {type: "plain_text", text: title, emoji: true}},
-      context(["🟠 DEV", "dev.fairways.tech", deviceIcon + " " + device, browser, messageTime.format(new Date())].join(" • ")),
+      context(["🟠 DEV • dev.fairways.tech", deviceIcon + " " + device + " • " + browser, model && "Model: " + model, messageTime.format(new Date())].filter(Boolean).join("\n")),
       section("*🧭 Journey*\n" + journey.join("\n")),
       ...emails,
-      section("*📍 " + (area || (map ? "Approximate location" : "Location unavailable")) + "*\n" + locationDetails +
-        (map ? "\n🗺️ IP-based coordinates: " + map : "")),
+      section("*📍 " + locationTitle + "*\n" + locationDetails),
       ...(data.source ? [section("*🌐 " + sources[data.source] + "*" + (data.hasCampaign ? "\nCampaign link" : ""))] : []),
       context("⚙️ " + details + "\n_Session: \`" + data.visit.slice(0, 8) + "…\` • Event: \`" + eventId.slice(0, 8) + "…\`_"),
     ],
   };
 }
 
-async function postToSlack(webhook: string, body: string) {
+export async function postToSlack(webhook: string, body: string) {
   async function post(attempt: number): Promise<Response | undefined> {
     try {
       const result = await fetch(webhook, {
@@ -229,13 +261,18 @@ async function postToSlack(webhook: string, body: string) {
 }
 
 export async function receiveVisit(request: Request) {
-  if (!browserRequest(request)) return new Response(null, {status: 403, headers: {"Cache-Control": "no-store"}});
+  // The dashboard reaches visitors over IPv6 as well; this site has IPv4 only. Its server may
+  // therefore pass on the address it saw. A browser can never supply an address itself.
+  const relayed = request.headers.has("authorization");
+  if (relayed ? !(await fromDashboardServer(request.headers.get("authorization"))) : !browserRequest(request)) {
+    return new Response(null, {status: 403, headers: {"Cache-Control": "no-store"}});
+  }
   const reply = (status: number) => new Response(null, {status, headers: cors});
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return reply(415);
   const data = await readEvent(request);
   if (!data) return reply(400);
-  // Only Vercel's edge-provided address is used. No IP/host/location is accepted in the payload.
-  const ip = request.headers.get("x-vercel-forwarded-for")?.trim() ?? "";
+  // Only an edge-observed address is used. No IP/host/location is accepted in the payload.
+  const ip = request.headers.get(relayed ? "x-fairways-visitor-ip" : "x-vercel-forwarded-for")?.trim() ?? "";
   if (process.env.VERCEL !== "1" || !isIP(ip)) return reply(503);
   if (!withinBudget(ip)) return reply(429);
 
@@ -248,6 +285,6 @@ export async function receiveVisit(request: Request) {
     console.warn("[CORPORATE_VISIT] Invalid DEV webhook configuration");
     return reply(503);
   }
-  const sent = await postToSlack(webhook, JSON.stringify(await slackPayload(data, request.headers, ip)));
+  const sent = await postToSlack(webhook, JSON.stringify(await slackPayload(data, request.headers, ip, relayed)));
   return reply(sent ? 204 : 502);
 }

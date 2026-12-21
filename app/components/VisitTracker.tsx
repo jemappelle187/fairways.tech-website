@@ -87,6 +87,47 @@ function getUtmParameters(): Record<string, string> {
   return Object.fromEntries(entries);
 }
 
+const IPV6_KEY = "fw_tracker_ipv6_v1";
+const IPV6_LIFETIME_MS = 10 * 60 * 1000;
+let ipv6Request: Promise<string | undefined> | null = null;
+
+function cachedIpv6(): string | undefined {
+  try {
+    const stored = JSON.parse(window.sessionStorage.getItem(IPV6_KEY) || "null") as { ip?: string; until?: number } | null;
+    return stored && typeof stored.ip === "string" && Number(stored.until) > Date.now() ? stored.ip : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** This site is reachable over IPv4 only. The IPv6 address, where the visitor has one, often gives a
+ * closer location estimate. The server uses it only when it matches the observed IPv4 network. */
+function readIpv6(): Promise<string | undefined> {
+  const cached = cachedIpv6();
+  if (cached !== undefined) return Promise.resolve(cached || undefined);
+  ipv6Request ??= (async () => {
+    let ip = "";
+    try {
+      const response = await fetch("https://api6.ipify.org?format=json", {
+        credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", redirect: "error",
+        signal: AbortSignal.timeout(1500),
+      });
+      const value = response.ok ? (await response.json() as { ip?: unknown }).ip : undefined;
+      if (typeof value === "string" && value.length <= 64 && /^[0-9a-f:]+$/i.test(value) && value.includes(":")) ip = value;
+    } catch {
+      // No IPv6 connection, blocked or slow: the visit is reported with IPv4 alone.
+    }
+    try {
+      window.sessionStorage.setItem(IPV6_KEY, JSON.stringify({ ip, until: Date.now() + IPV6_LIFETIME_MS }));
+    } catch {
+      // Storage unavailable: ask again on the next page.
+    }
+    ipv6Request = null;
+    return ip || undefined;
+  })();
+  return ipv6Request;
+}
+
 function sendEvent(payload: Record<string, unknown>) {
   void fetch("/api/umami-to-slack", {
     method: "POST",
@@ -130,7 +171,7 @@ export function VisitTracker() {
       const url = window.location.href;
       if (lastTrackedUrlRef.current === url) return;
 
-      const clarity = await resolveClarityStatus();
+      const [clarity, ipv6] = await Promise.all([resolveClarityStatus(), readIpv6()]);
       if (cancelled || lastTrackedUrlRef.current === url) return;
       lastTrackedUrlRef.current = url;
 
@@ -152,6 +193,7 @@ export function VisitTracker() {
         screen: `${window.innerWidth}x${window.innerHeight}`,
         utm: getUtmParameters(),
         clarity,
+        ipv6,
       });
     })();
 
@@ -189,6 +231,7 @@ export function VisitTracker() {
         targetUrl,
         utm: getUtmParameters(),
         clarity,
+        ipv6: cachedIpv6() || undefined,
       });
     };
 
