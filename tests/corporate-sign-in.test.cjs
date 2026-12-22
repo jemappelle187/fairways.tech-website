@@ -99,3 +99,18 @@ test("the full typed address, phone model and Android version are shown", async 
   assert.doesNotMatch(masked.slack, /Phone model|System:/);
   assert.equal((await send(t, {authorization: token()}, notice({account: "a`b." + "x".repeat(70) + "@example.test"}))).status, 204);
 });
+
+test("an IPv6 address gives the location and the checked dotted address is shown beside it", async t => {
+  const both = await send(t, {authorization: token()}, notice({client: "WEB_BROWSER", platform: "IOS", ip: "2001:1c00:a7a1:7c00::5", ipv4: "94.208.108.238"}));
+  assert.equal(both.status, 204);
+  assert.match(both.slack, /IPv6: 2001:1c00:a7a1:7c00::5 \(used for the location\)\\nIPv4: 94\.208\.108\.238/);
+  assert.match(both.slack, /Estimated location: The Hague/);
+  const lookups = [];
+  // The comparison address must be dotted and accompany an IPv6 location only.
+  for (const change of [{ipv4: "2001:db8::1", ip: "2001:db8::2"}, {ipv4: "94.208.108.238"}, {ipv4: "not an ip", ip: "2001:db8::2"}]) {
+    const result = await send(t, {authorization: token()}, notice(change));
+    lookups.push(result.status);
+  }
+  assert.deepEqual(lookups, [400, 400, 400]);
+  assert.equal((await send(t, {authorization: token()}, notice({ip: "2001:db8::2", ipv4: null}))).status, 204);
+});

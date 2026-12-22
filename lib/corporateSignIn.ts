@@ -15,7 +15,7 @@ const headings = {
 const platforms: Record<string, string> = {IOS: "iOS", ANDROID: "Android", MACOS: "macOS", WINDOWS: "Windows", LINUX: "Linux", CHROMEOS: "ChromeOS"};
 const activity = "https://dev.fairways.tech/sign-in-activity";
 type Notice = {outcome: keyof typeof headings; client: "WEB_BROWSER" | "MOBILE_APP"; platform: string; deviceType: string;
-  account: string | null; at: number; ip: string | null; browser?: string | null; model?: string | null; osVersion?: string | null};
+  account: string | null; at: number; ip: string | null; ipv4?: string | null; browser?: string | null; model?: string | null; osVersion?: string | null};
 // Any address the identity server accepted, or the masked form older servers send. Slack shows it as plain text,
 // so a stricter pattern here would only drop a notice the Founder should see.
 const accountPattern = /^[^\s@<>\x00-\x1f\x7f]{1,128}@[^\s@<>\x00-\x1f\x7f]{1,253}$/;
@@ -24,8 +24,9 @@ export function readNotice(value: unknown): Notice | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   const keys = ["outcome", "client", "platform", "deviceType", "account", "at", "ip"];
-  // Later identity servers add the browser, phone model and system version; older notices lack them.
-  const optional = ["browser", "model", "osVersion"];
+  // Later identity servers add the browser, phone model and system version, and the dotted address next to an IPv6 ip;
+  // older notices lack them.
+  const optional = ["browser", "model", "osVersion", "ipv4"];
   if (!keys.every(key => key in v) || Object.keys(v).some(key => !keys.includes(key) && !optional.includes(key))) return null;
   if (v.model !== undefined && v.model !== null && (typeof v.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}$/.test(v.model))) return null;
   if (v.osVersion !== undefined && v.osVersion !== null && (typeof v.osVersion !== "string" || !/^\d{1,3}(?:\.\d{1,3}){0,2}$/.test(v.osVersion))) return null;
@@ -38,6 +39,7 @@ export function readNotice(value: unknown): Notice | null {
   if (v.account !== null && (typeof v.account !== "string" || v.account.length > 254 || !accountPattern.test(v.account))) return null;
   if (typeof v.at !== "number" || !Number.isSafeInteger(v.at) || Math.abs(v.at - Date.now()) > 86_400_000) return null;
   if (v.ip !== null && (typeof v.ip !== "string" || !isIP(v.ip))) return null;
+  if (v.ipv4 !== undefined && v.ipv4 !== null && (typeof v.ipv4 !== "string" || isIP(v.ipv4) !== 4 || isIP(String(v.ip)) !== 6)) return null;
   return v as Notice;
 }
 
@@ -65,7 +67,8 @@ export async function signInMessage(n: Notice) {
     const area = geo ? [geo.city, geo.region, geo.country].filter(Boolean).join(", ") : "";
     const text = n.ip
       ? "📍 " + (area ? "Estimated location: " + area + (geo?.radiusKm ? " (within about " + geo.radiusKm + " km)" : "") : "Location unavailable") +
-        "\n" + (isIP(n.ip) === 6 ? "IPv6: " : "IPv4: ") + n.ip + (geo?.network ? "\nNetwork: " + geo.network : "")
+        "\n" + (isIP(n.ip) === 6 ? "IPv6: " + n.ip + " (used for the location)" + (n.ipv4 ? "\nIPv4: " + n.ipv4 : "") : "IPv4: " + n.ip) +
+        (geo?.network ? "\nNetwork: " + geo.network : "")
       : "📍 IP address and location appear in Sign-in activity after about 10 minutes.";
     blocks.push({type: "section", text: {type: "plain_text", text}});
   }
