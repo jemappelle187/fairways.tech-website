@@ -69,8 +69,8 @@ test("other identities, browsers and malformed notices are refused before Slack"
     assert.equal(result.status, 403);
     assert.equal(result.slack, "");
   }
-  for (const body of [notice({account: "sackan.demo@fairways.tech"}), notice({outcome: "OTHER"}), notice({ip: "evil"}), notice({at: 0}),
-    {...notice(), extra: 1}, notice({platform: "<script>"}), notice({browser: "<b>Chrome</b> 1"}), notice({browser: 154}), "not json"]) {
+  for (const body of [notice({account: "no address"}), notice({account: "<a@b.c>"}), notice({account: "a`b@c.d"}), notice({outcome: "OTHER"}), notice({ip: "evil"}), notice({at: 0}),
+    {...notice(), extra: 1}, notice({platform: "<script>"}), notice({browser: "<b>Chrome</b> 1"}), notice({browser: 154}), notice({model: "<i>x</i>"}), notice({osVersion: "14 beta"}), "not json"]) {
     const result = await send(t, {authorization: token()}, body);
     assert.equal(result.status, 400, JSON.stringify(body).slice(0, 60));
     assert.equal(result.slack, "");
@@ -85,4 +85,16 @@ test("the browser named by the identity server is shown, and older notices witho
   assert.equal(none.status, 204);
   assert.doesNotMatch(none.slack, /Browser:/);
   assert.match((await send(t, {authorization: token()}, notice({ip: "2a02:a420:1::7"}))).slack, /IPv6: 2a02:a420:1::7/);
+});
+
+test("the full typed address, phone model and Android version are shown", async t => {
+  const full = await send(t, {authorization: token()}, notice({client: "WEB_BROWSER", platform: "ANDROID", account: "angel.example@gmail.com",
+    browser: "Chrome 154", model: "SM-A155F", osVersion: "14.0.0"}));
+  assert.equal(full.status, 204);
+  assert.match(full.slack, /Account: angel\.example@gmail\.com/);
+  assert.match(full.slack, /Phone model: SM-A155F\\nSystem: Android 14\\nBrowser: Chrome 154/);
+  const masked = await send(t, {authorization: token()}, notice({model: null, osVersion: null}));
+  assert.equal(masked.status, 204);
+  assert.match(masked.slack, /Account: s\*\*\*@fairways\.tech/);
+  assert.doesNotMatch(masked.slack, /Phone model|System:/);
 });

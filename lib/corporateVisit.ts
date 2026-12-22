@@ -190,7 +190,10 @@ function browserMark(userAgent: string, languages: string) {
 
 async function slackPayload(data: VisitBatch, headers: Headers, ip: string, relayed: boolean) {
   const userAgent = headers.get("user-agent") ?? "";
-  const {device, browserLabel, model, os, isBot} = parseUserAgent(userAgent, headers.get("sec-ch-ua-model"));
+  const {device, browserLabel, model, os: family, isBot} = parseUserAgent(userAgent, headers.get("sec-ch-ua-model"));
+  // Chromium browsers hide the real Android version ("Android 10; K") but send it as a hint once the dashboard asks.
+  const release = /^"(\d{1,3}(?:\.\d{1,3}){0,2})"$/.exec(headers.get("sec-ch-ua-platform-version") ?? "")?.[1];
+  const os = family + (release && release !== "0.0.0" && family === "Android" ? " " + release.replace(/(?:\.0)+$/, "") : "");
   // The dashboard sees IPv6 when the device has it; this site only ever sees the dotted IPv4 address.
   const v6 = isIP(ip) === 6 ? ip : null;
   const v4 = isIP(ip) === 4 ? ip : verifiedNumber(data.address);

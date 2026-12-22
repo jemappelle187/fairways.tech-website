@@ -149,6 +149,16 @@ test("each message names the browser with its version, all languages and a mark 
   assert.match(a.slack, /IPv4: 154\.163\.223\.240/);
   assert.doesNotMatch(a.slack, /accept-language|Mozilla/);
 });
+test("client hints add the phone model and the real Android version", async t => {
+  const chrome = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36";
+  const base = {authorization: token(), "x-fairways-visitor-ip": "154.163.223.240", "user-agent": chrome};
+  const hinted = await send(t, {...base, "sec-ch-ua-model": '"SM-A155F"', "sec-ch-ua-platform-version": '"14.0.0"'});
+  assert.match(hinted.slack, /Model: SM-A155F/);
+  assert.match(hinted.slack, /Android 14 •/);
+  const plain = await send(t, {...base, "sec-ch-ua-platform-version": '"14.0.0; x"'});
+  assert.doesNotMatch(plain.slack, /Model:|Android 14/);
+});
+
 test("with both addresses, the IPv4 estimate is given for comparison when it differs", async t => {
   const saved = [process.env.VERCEL, process.env.SLACK_WEBHOOK_URL_DEV];
   process.env.VERCEL = "1"; process.env.SLACK_WEBHOOK_URL_DEV = "https://hooks.slack.com/services/T/B/fixture";

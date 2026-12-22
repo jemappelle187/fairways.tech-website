@@ -15,22 +15,26 @@ const headings = {
 const platforms: Record<string, string> = {IOS: "iOS", ANDROID: "Android", MACOS: "macOS", WINDOWS: "Windows", LINUX: "Linux", CHROMEOS: "ChromeOS"};
 const activity = "https://dev.fairways.tech/sign-in-activity";
 type Notice = {outcome: keyof typeof headings; client: "WEB_BROWSER" | "MOBILE_APP"; platform: string; deviceType: string;
-  account: string | null; at: number; ip: string | null; browser?: string | null};
+  account: string | null; at: number; ip: string | null; browser?: string | null; model?: string | null; osVersion?: string | null};
+// A typed address in the HTML email syntax, or the masked form older identity servers send.
+const accountPattern = /^(?:[^\s@*<>&|`]\*\*\*|[a-zA-Z0-9.!#$%&'*+\/=?^_{|}~-]{1,64})@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 
 export function readNotice(value: unknown): Notice | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   const keys = ["outcome", "client", "platform", "deviceType", "account", "at", "ip"];
-  // The identity server adds the browser; notices from before that change have no such field.
-  const fields = "browser" in v ? [...keys, "browser"] : keys;
-  if (Object.keys(v).length !== fields.length || !fields.every(key => key in v)) return null;
+  // Later identity servers add the browser, phone model and system version; older notices lack them.
+  const optional = ["browser", "model", "osVersion"];
+  if (!keys.every(key => key in v) || Object.keys(v).some(key => !keys.includes(key) && !optional.includes(key))) return null;
+  if (v.model !== undefined && v.model !== null && (typeof v.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}$/.test(v.model))) return null;
+  if (v.osVersion !== undefined && v.osVersion !== null && (typeof v.osVersion !== "string" || !/^\d{1,3}(?:\.\d{1,3}){0,2}$/.test(v.osVersion))) return null;
   if (v.browser !== undefined && v.browser !== null &&
       (typeof v.browser !== "string" || !/^[A-Z][A-Za-z]{1,15}(?: [A-Z][A-Za-z]{1,15})? \d{1,4}(?:\.\d{1,3})?$/.test(v.browser))) return null;
   if (typeof v.outcome !== "string" || !Object.hasOwn(headings, v.outcome)) return null;
   if (v.client !== "WEB_BROWSER" && v.client !== "MOBILE_APP") return null;
   if (typeof v.platform !== "string" || !/^[A-Z_]{2,20}$/.test(v.platform)) return null;
   if (typeof v.deviceType !== "string" || !/^[A-Z_]{2,20}$/.test(v.deviceType)) return null;
-  if (v.account !== null && (typeof v.account !== "string" || !/^[^\s@*<>&|`]\*\*\*@[A-Za-z0-9.-]{1,253}$/.test(v.account))) return null;
+  if (v.account !== null && (typeof v.account !== "string" || v.account.length > 254 || !accountPattern.test(v.account))) return null;
   if (typeof v.at !== "number" || !Number.isSafeInteger(v.at) || Math.abs(v.at - Date.now()) > 86_400_000) return null;
   if (v.ip !== null && (typeof v.ip !== "string" || !isIP(v.ip))) return null;
   return v as Notice;
@@ -53,7 +57,9 @@ export async function signInMessage(n: Notice) {
     blocks.push({type: "section", text: {type: "plain_text", text: "More than 20 failed sign-ins in 10 minutes. Further attempts in this period appear only in Sign-in activity."}});
   } else {
     if (n.account) blocks.push({type: "section", text: {type: "plain_text", text: "Account: " + n.account}});
-    if (n.browser) blocks.push({type: "section", text: {type: "plain_text", text: "Browser: " + n.browser}});
+    const system = n.osVersion ? label(n.platform) + " " + n.osVersion.replace(/(?:\.0)+$/, "") : "";
+    const phone = [n.model ? "Phone model: " + n.model : "", system ? "System: " + system : "", n.browser ? "Browser: " + n.browser : ""].filter(Boolean);
+    if (phone.length) blocks.push({type: "section", text: {type: "plain_text", text: phone.join("\n")}});
     const geo = n.ip ? await lookupIpLocation(n.ip) : null;
     const area = geo ? [geo.city, geo.region, geo.country].filter(Boolean).join(", ") : "";
     const text = n.ip
