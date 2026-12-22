@@ -1,5 +1,7 @@
 export type ParsedUserAgent = {
   browser: string;
+  /** Browser with its major version, such as "Samsung Internet 30", for display. */
+  browserLabel: string;
   device: string;
   os: string;
   model: string;
@@ -15,6 +17,8 @@ export function parseUserAgent(ua: string | null, modelHint?: string | null): Pa
   const lower = raw.toLowerCase();
 
   const browser = detectBrowser(lower);
+  const version = browserVersion(raw, browser);
+  const webView = /; wv\)/.test(raw) ? " (in-app view)" : "";
   const device = lower.includes("ipad")
     ? "iPad"
     : lower.includes("iphone")
@@ -37,7 +41,7 @@ export function parseUserAgent(ua: string | null, modelHint?: string | null): Pa
             : "Other";
   const isBot = /bot|crawler|spider|slurp|headless|lighthouse|vercel-screenshot/i.test(raw);
 
-  return { browser, device, os, isBot, model: readDeviceModel(raw, modelHint) };
+  return { browser, browserLabel: browser + (version ? " " + version : "") + webView, device, os, isBot, model: readDeviceModel(raw, modelHint) };
 }
 
 function readDeviceModel(ua: string, hint?: string | null) {
@@ -56,6 +60,9 @@ function cleanModel(value?: string) {
 
 function detectBrowser(lower: string): string {
   if (/duckduckgo\/|(?:^|\s)ddg\//.test(lower)) return "DuckDuckGo";
+  // Samsung Internet and Opera also name Chrome in their user agent, so they are recognised first.
+  if (lower.includes("samsungbrowser/")) return "Samsung Internet";
+  if (/\bopr\/|opios\//.test(lower)) return "Opera";
   if (lower.includes("crios/")) return "Chrome";
   if (lower.includes("fxios/")) return "Firefox";
   if (lower.includes("edgios/")) return "Edge";
@@ -64,4 +71,19 @@ function detectBrowser(lower: string): string {
   if (lower.includes("firefox/")) return "Firefox";
   if (lower.includes("safari/")) return "Safari";
   return "Other";
+}
+
+const versionMarkers: Record<string, RegExp> = {
+  "DuckDuckGo": /\b(?:DuckDuckGo|Ddg)\/(\d{1,4})/i,
+  "Samsung Internet": /\bSamsungBrowser\/(\d{1,4})/,
+  "Opera": /\b(?:OPR|OPiOS)\/(\d{1,4})/,
+  "Chrome": /\b(?:CriOS|Chrome)\/(\d{1,4})/,
+  "Firefox": /\b(?:FxiOS|Firefox)\/(\d{1,4})/,
+  "Edge": /\b(?:EdgiOS|Edg)\/(\d{1,4})/,
+  "Safari": /\bVersion\/(\d{1,4}(?:\.\d{1,3})?)/,
+};
+
+/** Major version as the browser reports it. It tells two browsers apart; it is not proof of a device. */
+function browserVersion(ua: string, browser: string) {
+  return versionMarkers[browser]?.exec(ua)?.[1] ?? "";
 }

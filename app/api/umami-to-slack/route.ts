@@ -253,7 +253,7 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
   const observedIp = isIP(edgeIp) ? edgeIp : getClientIp(req);
   const clientIp = observedIp && isIP(observedIp) ? observedIp : null;
   const userAgent = req.headers.get("user-agent");
-  const { browser, device, model, os, isBot } = parseUserAgent(userAgent, req.headers.get("sec-ch-ua-model"));
+  const { browser, browserLabel, device, model, os, isBot } = parseUserAgent(userAgent, req.headers.get("sec-ch-ua-model"));
   const hostname = text(body.hostname, 255);
   const environment = environmentLabel(hostname);
   const utm = cleanUtm(body.utm);
@@ -414,7 +414,7 @@ async function handleSessionEvent(req: NextRequest, body: SessionEventPayload) {
   ].filter(Boolean).join("\n");
   const blocks = [
     { type: "header", text: { type: "plain_text", text: `${titleEmoji} ${title}`, emoji: true } },
-    { type: "context", elements: [{ type: "mrkdwn", text: [environment.badge, `${deviceEmoji} ${device} • ${browser}`, model && `Model: ${model}`, amsterdamTime(body.occurredAt), `${status} • session #${sessionNumber}`].filter(Boolean).join("\n") }] },
+    { type: "context", elements: [{ type: "mrkdwn", text: [environment.badge, `${deviceEmoji} ${device} • ${browserLabel}`, model && `Model: ${model}`, amsterdamTime(body.occurredAt), `${status} • session #${sessionNumber}`].filter(Boolean).join("\n") }] },
     { type: "section", text: { type: "mrkdwn", text: `*🧭 Journey*\n${route}${duration !== "0s" ? `\n⏱️ ${duration}` : ""}${isBot ? "\n🤖 Likely bot" : ""}${session.converted ? "\n🎯 High intent" : ""}` } },
     { type: "section", text: { type: "mrkdwn", text: `*📍 ${slackEscape(location)}*\n${locationDetails}` } },
     { type: "section", text: { type: "mrkdwn", text: `*🌐 ${slackEscape(source)}*${sourceDetails ? `\n${sourceDetails}` : ""}` } },

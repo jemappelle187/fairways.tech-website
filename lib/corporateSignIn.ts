@@ -15,13 +15,17 @@ const headings = {
 const platforms: Record<string, string> = {IOS: "iOS", ANDROID: "Android", MACOS: "macOS", WINDOWS: "Windows", LINUX: "Linux", CHROMEOS: "ChromeOS"};
 const activity = "https://dev.fairways.tech/sign-in-activity";
 type Notice = {outcome: keyof typeof headings; client: "WEB_BROWSER" | "MOBILE_APP"; platform: string; deviceType: string;
-  account: string | null; at: number; ip: string | null};
+  account: string | null; at: number; ip: string | null; browser?: string | null};
 
 export function readNotice(value: unknown): Notice | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   const keys = ["outcome", "client", "platform", "deviceType", "account", "at", "ip"];
-  if (Object.keys(v).length !== keys.length || !keys.every(key => key in v)) return null;
+  // The identity server adds the browser; notices from before that change have no such field.
+  const fields = "browser" in v ? [...keys, "browser"] : keys;
+  if (Object.keys(v).length !== fields.length || !fields.every(key => key in v)) return null;
+  if (v.browser !== undefined && v.browser !== null &&
+      (typeof v.browser !== "string" || !/^[A-Z][A-Za-z]{1,15}(?: [A-Z][A-Za-z]{1,15})? \d{1,4}(?:\.\d{1,3})?$/.test(v.browser))) return null;
   if (typeof v.outcome !== "string" || !Object.hasOwn(headings, v.outcome)) return null;
   if (v.client !== "WEB_BROWSER" && v.client !== "MOBILE_APP") return null;
   if (typeof v.platform !== "string" || !/^[A-Z_]{2,20}$/.test(v.platform)) return null;
@@ -49,11 +53,12 @@ export async function signInMessage(n: Notice) {
     blocks.push({type: "section", text: {type: "plain_text", text: "More than 20 failed sign-ins in 10 minutes. Further attempts in this period appear only in Sign-in activity."}});
   } else {
     if (n.account) blocks.push({type: "section", text: {type: "plain_text", text: "Account: " + n.account}});
+    if (n.browser) blocks.push({type: "section", text: {type: "plain_text", text: "Browser: " + n.browser}});
     const geo = n.ip ? await lookupIpLocation(n.ip) : null;
     const area = geo ? [geo.city, geo.region, geo.country].filter(Boolean).join(", ") : "";
     const text = n.ip
       ? "📍 " + (area ? "Estimated location: " + area + (geo?.radiusKm ? " (within about " + geo.radiusKm + " km)" : "") : "Location unavailable") +
-        "\nIP: " + n.ip + (geo?.network ? "\nNetwork: " + geo.network : "")
+        "\n" + (isIP(n.ip) === 6 ? "IPv6: " : "IPv4: ") + n.ip + (geo?.network ? "\nNetwork: " + geo.network : "")
       : "📍 IP address and location appear in Sign-in activity after about 10 minutes.";
     blocks.push({type: "section", text: {type: "plain_text", text}});
   }
