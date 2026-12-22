@@ -53,7 +53,7 @@ test("a sign-in reported by the identity server reaches Slack with place and tim
   const {status, slack} = await send(t, {authorization: token()});
   assert.equal(status, 204);
   for (const part of ["✅ Signed in", "📱 App - Android", "20 December 2026 at 22:30 UTC", "Account: s***@fairways.tech",
-    "Estimated location: The Hague, Netherlands (within about 10 km)", "IP: 94.208.108.238", "sign-in-activity"]) assert.ok(slack.includes(part), part);
+    "Estimated location: The Hague, Netherlands (within about 10 km)", "IPv4: 94.208.108.238", "sign-in-activity"]) assert.ok(slack.includes(part), part);
   assert.doesNotMatch(slack, /[\u2013\u2014]/);
 });
 test("a failed dashboard attempt without an address says where to find it", async t => {
@@ -69,10 +69,33 @@ test("other identities, browsers and malformed notices are refused before Slack"
     assert.equal(result.status, 403);
     assert.equal(result.slack, "");
   }
-  for (const body of [notice({account: "sackan.demo@fairways.tech"}), notice({outcome: "OTHER"}), notice({ip: "evil"}), notice({at: 0}),
-    {...notice(), extra: 1}, notice({platform: "<script>"}), "not json"]) {
+  for (const body of [notice({account: "no address"}), notice({account: "<a@b.c>"}), notice({outcome: "OTHER"}), notice({ip: "evil"}), notice({at: 0}),
+    {...notice(), extra: 1}, notice({platform: "<script>"}), notice({browser: "<b>Chrome</b> 1"}), notice({browser: 154}), notice({model: "<i>x</i>"}), notice({osVersion: "14 beta"}), "not json"]) {
     const result = await send(t, {authorization: token()}, body);
     assert.equal(result.status, 400, JSON.stringify(body).slice(0, 60));
     assert.equal(result.slack, "");
   }
+});
+
+test("the browser named by the identity server is shown, and older notices without it still arrive", async t => {
+  const named = await send(t, {authorization: token()}, notice({client: "WEB_BROWSER", platform: "ANDROID", browser: "Samsung Internet 30"}));
+  assert.equal(named.status, 204);
+  assert.match(named.slack, /Browser: Samsung Internet 30/);
+  const none = await send(t, {authorization: token()}, notice({browser: null}));
+  assert.equal(none.status, 204);
+  assert.doesNotMatch(none.slack, /Browser:/);
+  assert.match((await send(t, {authorization: token()}, notice({ip: "2a02:a420:1::7"}))).slack, /IPv6: 2a02:a420:1::7/);
+});
+
+test("the full typed address, phone model and Android version are shown", async t => {
+  const full = await send(t, {authorization: token()}, notice({client: "WEB_BROWSER", platform: "ANDROID", account: "angel.example@gmail.com",
+    browser: "Chrome 154", model: "SM-A155F", osVersion: "14.0.0"}));
+  assert.equal(full.status, 204);
+  assert.match(full.slack, /Account: angel\.example@gmail\.com/);
+  assert.match(full.slack, /Phone model: SM-A155F\\nSystem: Android 14\\nBrowser: Chrome 154/);
+  const masked = await send(t, {authorization: token()}, notice({model: null, osVersion: null}));
+  assert.equal(masked.status, 204);
+  assert.match(masked.slack, /Account: s\*\*\*@fairways\.tech/);
+  assert.doesNotMatch(masked.slack, /Phone model|System:/);
+  assert.equal((await send(t, {authorization: token()}, notice({account: "a`b." + "x".repeat(70) + "@example.test"}))).status, 204);
 });

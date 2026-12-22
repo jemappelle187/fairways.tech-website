@@ -1,5 +1,5 @@
 import {isIP} from "node:net";
-import {randomUUID} from "node:crypto";
+import {createHash, randomUUID} from "node:crypto";
 import {parseUserAgent} from "./parseUserAgent";
 import {lookupIpLocation, vercelIpLocation} from "./corporateIpLocation";
 import {fromDashboardServer} from "./dashboardRelay";
@@ -178,17 +178,38 @@ function context(text: string) {
   return {type: "context", elements: [{type: "mrkdwn", text, verbatim: true}]};
 }
 
+type Place = {city: string; region: string; country: string; radiusKm: number | null};
+const placeText = (g: Place) => [g.city, g.region, g.country].filter(Boolean).join(", ").replace(/&/g, "&amp;") +
+  (g.radiusKm ? " (within about " + g.radiusKm + " km)" : "");
+
+/** A short mark of the browser's own description and languages. Equal marks mean the same kind of browser
+ * with the same settings, which often is one device; different marks are certainly different browsers. */
+function browserMark(userAgent: string, languages: string) {
+  return createHash("sha256").update(userAgent + "\n" + languages).digest("hex").slice(0, 6);
+}
+
 async function slackPayload(data: VisitBatch, headers: Headers, ip: string, relayed: boolean) {
-  const {device, browser, model, os, isBot} = parseUserAgent(headers.get("user-agent"), headers.get("sec-ch-ua-model"));
-  const lookup = await lookupIpLocation(ip);
+  const userAgent = headers.get("user-agent") ?? "";
+  const {device, browserLabel, model, os: family, isBot} = parseUserAgent(userAgent, headers.get("sec-ch-ua-model"));
+  // Chromium browsers hide the real Android version ("Android 10; K") but send it as a hint once the dashboard asks.
+  const release = /^"(\d{1,3}(?:\.\d{1,3}){0,2})"$/.exec(headers.get("sec-ch-ua-platform-version") ?? "")?.[1];
+  const os = family + (release && release !== "0.0.0" && family === "Android" ? " " + release.replace(/(?:\.0)+$/, "") : "");
+  // The dashboard sees IPv6 when the device has it; this site only ever sees the dotted IPv4 address.
+  const v6 = isIP(ip) === 6 ? ip : null;
+  const v4 = isIP(ip) === 4 ? ip : verifiedNumber(data.address);
+  const [lookup, v4Lookup] = await Promise.all([lookupIpLocation(ip), v6 && v4 ? lookupIpLocation(v4) : null]);
   const geo = lookup ?? vercelIpLocation(relayed ? new Headers() : headers);
   const area = [geo.city, geo.region, geo.country].filter(Boolean).join(", ").replace(/&/g, "&amp;");
   const locationTitle = area || geo.mapLink
     ? "Estimated location: " + (area || "see coordinates") + (geo.radiusKm ? " (within about " + geo.radiusKm + " km)" : "")
     : "Location unavailable";
+  const comparison = v4Lookup && placeText(v4Lookup) !== placeText(geo) ? "IPv4 estimate for comparison: " + placeText(v4Lookup) : "";
   const locationDetails = [
-    lookup ? "IP-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
-    "IP: " + (isIP(ip) === 4 ? ip : verifiedNumber(data.address) ?? "no numeric address (IPv6 connection)"),
+    lookup ? (v6 ? "IPv6" : "IPv4") + "-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
+    v6 ? "IPv6: \`" + v6 + "\` (used for the location)"
+      : relayed ? "IPv6: none - this device reached the dashboard over IPv4" : "IPv6: not visible - this route is IPv4 only",
+    "IPv4: " + (v4 ?? "not reported"),
+    comparison,
     geo.network && "Network: " + geo.network.replace(/&/g, "&amp;"),
     geo.asn && "ASN: " + geo.asn,
     geo.mapLink && "🗺️ IP-based coordinates: " + geo.mapLink,
@@ -209,9 +230,12 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string, rela
   const emails = data.events.flatMap((item, index) => item.email
     ? [{type: "section", text: {type: "plain_text",
         text: "✉️ Email entered at step " + (firstStep + index) + " (unverified)\n" + item.email}}] : []);
-  const language = headers.get("accept-language")?.split(/[,;]/, 1)[0].trim() ?? "";
-  const details = [os, data.screen, /^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$/i.test(language) ? language : "",
+  const languages = (headers.get("accept-language") ?? "").slice(0, 120);
+  const shownLanguages = languages.split(",").map(part => part.split(";")[0].trim())
+    .filter(tag => /^(?:[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}|\*)$/i.test(tag)).slice(0, 6).join(", ");
+  const details = [os, data.screen, shownLanguages && "Languages: " + shownLanguages,
     last === "visit" || last === "navigation" ? "Page viewed" : eventNames[last]].filter(Boolean).join(" • ");
+  const mark = userAgent ? "Browser mark: \`" + browserMark(userAgent, languages) + "\`" : "";
   const eventId = randomUUID();
   return {
     unfurl_links: false,
@@ -219,12 +243,12 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string, rela
     text: "🟠 DEV " + eventNames[first] + " on dev.fairways.tech",
     blocks: [
       {type: "header", text: {type: "plain_text", text: title, emoji: true}},
-      context(["🟠 DEV • dev.fairways.tech", deviceIcon + " " + device + " • " + browser, model && "Model: " + model, messageTime.format(new Date())].filter(Boolean).join("\n")),
+      context(["🟠 DEV • dev.fairways.tech", deviceIcon + " " + device + " • " + browserLabel, model && "Model: " + model, messageTime.format(new Date())].filter(Boolean).join("\n")),
       section("*🧭 Journey*\n" + journey.join("\n")),
       ...emails,
       section("*📍 " + locationTitle + "*\n" + locationDetails),
       ...(data.source ? [section("*🌐 " + sources[data.source] + "*" + (data.hasCampaign ? "\nCampaign link" : ""))] : []),
-      context("⚙️ " + details + "\n_Session: \`" + data.visit.slice(0, 8) + "…\` • Event: \`" + eventId.slice(0, 8) + "…\`_"),
+      context("⚙️ " + details + (mark ? "\n" + mark : "") + "\n_Session: \`" + data.visit.slice(0, 8) + "…\` • Event: \`" + eventId.slice(0, 8) + "…\`_"),
     ],
   };
 }
