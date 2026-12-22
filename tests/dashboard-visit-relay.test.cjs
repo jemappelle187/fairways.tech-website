@@ -188,3 +188,12 @@ test("with both addresses, the IPv4 estimate is given for comparison when it dif
   assert.match(slack, /IPv4 estimate for comparison: Amsterdam, Netherlands \(within about 100 km\)/);
   assert.match(slack, /IPv4: 94\.208\.108\.238/);
 });
+
+test("the address typed at a sign-in attempt is shown in full, marked unverified", async t => {
+  const body = {...payload, events: [{event: "login-attempt", page: "entry", email: "angel.example@gmail.com"}]};
+  const result = await send(t, {authorization: token(), "x-fairways-visitor-ip": "154.163.223.240"}, body);
+  assert.match(result.slack, /Email entered at step 1 \(unverified\)\\nangel\.example@gmail\.com/);
+  const outside = await send(t, {authorization: token(), "x-fairways-visitor-ip": "154.163.223.240"},
+    {...payload, events: [{event: "visit", page: "entry", email: "angel.example@gmail.com"}]});
+  assert.equal(outside.slack, "");
+});
