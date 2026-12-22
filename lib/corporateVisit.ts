@@ -203,7 +203,8 @@ async function slackPayload(data: VisitBatch, headers: Headers, ip: string, rela
   const comparison = v4Lookup && placeText(v4Lookup) !== placeText(geo) ? "IPv4 estimate for comparison: " + placeText(v4Lookup) : "";
   const locationDetails = [
     lookup ? (v6 ? "IPv6" : "IPv4") + "-based estimate (<https://www.maxmind.com|MaxMind GeoLite>)" : (area || geo.mapLink) && "IP-based estimate (Vercel)",
-    v6 ? "IPv6: \`" + v6 + "\` (used for the location)" : "IPv6: none - this connection used IPv4",
+    v6 ? "IPv6: \`" + v6 + "\` (used for the location)"
+      : relayed ? "IPv6: none - this device reached the dashboard over IPv4" : "IPv6: not visible - this route is IPv4 only",
     "IPv4: " + (v4 ?? "not reported"),
     comparison,
     geo.network && "Network: " + geo.network.replace(/&/g, "&amp;"),

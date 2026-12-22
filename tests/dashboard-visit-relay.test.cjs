@@ -81,7 +81,7 @@ test("a browser keeps working but cannot supply an address", async t => {
   const {status, slack} = await send(t, {origin: "https://dev.fairways.tech", "x-fairways-visitor-ip": visitor});
   assert.equal(status, 204);
   assert.match(slack, /IPv4: 8\.8\.8\.8/);
-  assert.match(slack, /IPv6: none - this connection used IPv4/);
+  assert.match(slack, /IPv6: not visible - this route is IPv4 only/);
   assert.doesNotMatch(slack, /2a02/);
   assert.equal((await send(t, {origin: "https://example.com"})).status, 403);
 });
@@ -145,7 +145,7 @@ test("each message names the browser with its version, all languages and a mark 
   assert.ok(mark(a.slack) && mark(b.slack));
   assert.notEqual(mark(a.slack), mark(b.slack));
   assert.equal(mark(a.slack), mark(again.slack));
-  assert.match(a.slack, /IPv6: none - this connection used IPv4/);
+  assert.match(a.slack, /IPv6: none - this device reached the dashboard over IPv4/);
   assert.match(a.slack, /IPv4: 154\.163\.223\.240/);
   assert.doesNotMatch(a.slack, /accept-language|Mozilla/);
 });
