@@ -69,7 +69,7 @@ test("other identities, browsers and malformed notices are refused before Slack"
     assert.equal(result.status, 403);
     assert.equal(result.slack, "");
   }
-  for (const body of [notice({account: "no address"}), notice({account: "<a@b.c>"}), notice({account: "a`b@c.d"}), notice({outcome: "OTHER"}), notice({ip: "evil"}), notice({at: 0}),
+  for (const body of [notice({account: "no address"}), notice({account: "<a@b.c>"}), notice({outcome: "OTHER"}), notice({ip: "evil"}), notice({at: 0}),
     {...notice(), extra: 1}, notice({platform: "<script>"}), notice({browser: "<b>Chrome</b> 1"}), notice({browser: 154}), notice({model: "<i>x</i>"}), notice({osVersion: "14 beta"}), "not json"]) {
     const result = await send(t, {authorization: token()}, body);
     assert.equal(result.status, 400, JSON.stringify(body).slice(0, 60));
@@ -97,4 +97,5 @@ test("the full typed address, phone model and Android version are shown", async 
   assert.equal(masked.status, 204);
   assert.match(masked.slack, /Account: s\*\*\*@fairways\.tech/);
   assert.doesNotMatch(masked.slack, /Phone model|System:/);
+  assert.equal((await send(t, {authorization: token()}, notice({account: "a`b." + "x".repeat(70) + "@example.test"}))).status, 204);
 });

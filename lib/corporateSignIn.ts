@@ -16,8 +16,9 @@ const platforms: Record<string, string> = {IOS: "iOS", ANDROID: "Android", MACOS
 const activity = "https://dev.fairways.tech/sign-in-activity";
 type Notice = {outcome: keyof typeof headings; client: "WEB_BROWSER" | "MOBILE_APP"; platform: string; deviceType: string;
   account: string | null; at: number; ip: string | null; browser?: string | null; model?: string | null; osVersion?: string | null};
-// A typed address in the HTML email syntax, or the masked form older identity servers send.
-const accountPattern = /^(?:[^\s@*<>&|`]\*\*\*|[a-zA-Z0-9.!#$%&'*+\/=?^_{|}~-]{1,64})@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+// Any address the identity server accepted, or the masked form older servers send. Slack shows it as plain text,
+// so a stricter pattern here would only drop a notice the Founder should see.
+const accountPattern = /^[^\s@<>\x00-\x1f\x7f]{1,128}@[^\s@<>\x00-\x1f\x7f]{1,253}$/;
 
 export function readNotice(value: unknown): Notice | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
